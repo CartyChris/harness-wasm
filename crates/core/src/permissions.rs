@@ -109,16 +109,16 @@ impl Rules {
 pub fn mode_default(spec: &ToolSpec, mode: ApprovalMode) -> Permission {
     match (mode, spec.kind) {
         (_, ToolKind::Read) => Permission::Allow,
-        (ApprovalMode::ReadOnly, ToolKind::Write) => Permission::Deny,
-        (ApprovalMode::Ask, ToolKind::Write) => Permission::Ask,
-        (ApprovalMode::Auto, ToolKind::Write) => Permission::Allow,
+        (ApprovalMode::ReadOnly, _) => Permission::Deny,
+        (ApprovalMode::Ask, _) => Permission::Ask,
+        (ApprovalMode::Auto, _) => Permission::Allow,
     }
 }
 
 /// The effective decision for one tool call. Order: read-only sandbox
 /// (writes always denied) → per-tool rule → mode default.
 pub fn decide(spec: &ToolSpec, mode: ApprovalMode, rules: &Rules) -> Permission {
-    if mode == ApprovalMode::ReadOnly && spec.kind == ToolKind::Write {
+    if mode == ApprovalMode::ReadOnly && spec.kind != ToolKind::Read {
         return Permission::Deny;
     }
     rules.get(spec.name).unwrap_or_else(|| mode_default(spec, mode))

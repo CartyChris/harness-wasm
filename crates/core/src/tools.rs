@@ -4,6 +4,7 @@
 use crate::workspace::{apply_search_replace, clean_path, FileEdit, Workspace, MAX_FILES, MAX_FILE_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 pub const MAX_OUTPUT_CHARS: usize = 8_000;
 
@@ -11,6 +12,8 @@ pub const MAX_OUTPUT_CHARS: usize = 8_000;
 pub enum ToolKind {
     Read,
     Write,
+    /// Runs code in the sandbox (opaque origin, no network, no storage).
+    Run,
 }
 
 #[derive(Debug)]
@@ -23,7 +26,7 @@ pub struct ToolSpec {
     pub params: &'static str,
 }
 
-pub static REGISTRY: [ToolSpec; 6] = [
+pub static REGISTRY: [ToolSpec; 11] = [
     ToolSpec {
         name: "list_files",
         kind: ToolKind::Read,
@@ -35,8 +38,8 @@ pub static REGISTRY: [ToolSpec; 6] = [
         name: "read_file",
         kind: ToolKind::Read,
         title: "Read file",
-        description: "Read a workspace file. Returns numbered lines.",
-        params: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"#,
+        description: "Read a workspace file. Returns numbered lines. Long files come in parts: pass `offset` (first line, from 1) and `limit` to read on.",
+        params: r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}"#,
     },
     ToolSpec {
         name: "search_files",
@@ -66,7 +69,96 @@ pub static REGISTRY: [ToolSpec; 6] = [
         description: "Delete a workspace file.",
         params: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"#,
     },
+    ToolSpec {
+        name: "multi_edit",
+        kind: ToolKind::Write,
+        title: "Edit file",
+        description: "Make several exact SEARCH/REPLACE edits to one file in one go, in order. Each `search` must match exactly once at its turn; if one fails, none is applied.",
+        params: r#"{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"search":{"type":"string"},"replace":{"type":"string"}},"required":["search","replace"],"additionalProperties":false}}},"required":["path","edits"],"additionalProperties":false}"#,
+    },
+    ToolSpec {
+        name: "update_plan",
+        kind: ToolKind::Read,
+        title: "Plan",
+        description: "Show the user a short checklist for work with three or more steps, and keep it current. Send the whole list each time; at most one item is `doing`.",
+        params: r#"{"type":"object","properties":{"items":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"text":{"type":"string"},"status":{"type":"string","enum":["todo","doing","done"]}},"required":["text","status"],"additionalProperties":false}}},"required":["items"],"additionalProperties":false}"#,
+    },
+    ToolSpec {
+        name: "ask_user",
+        kind: ToolKind::Read,
+        title: "Question",
+        description: "Ask the user one question and wait for the answer. Use it only when a wrong guess would waste work. Offer up to 5 short options when you can.",
+        params: r#"{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","maxItems":5,"items":{"type":"string"}}},"required":["question"],"additionalProperties":false}"#,
+    },
+    ToolSpec {
+        name: "run_js",
+        kind: ToolKind::Run,
+        title: "Run JavaScript",
+        description: "Run JavaScript in an isolated sandbox (no network, no page access, 5 s limit) and get console output and the returned value. Workspace files are available as the object `files` (path to text). Use it to test logic or compute something. `await` and `return` work at the top level.",
+        params: r#"{"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}"#,
+    },
+    ToolSpec {
+        name: "check_page",
+        kind: ToolKind::Run,
+        title: "Check page",
+        description: "Load an HTML file from the workspace in an isolated sandbox for about a second and report script errors, console output, the title and the visible text. Use it after building or changing a page. Optional `script` runs in the page afterwards (for example to click something) and its returned value is reported.",
+        params: r#"{"type":"object","properties":{"path":{"type":"string"},"script":{"type":"string"}},"required":["path"],"additionalProperties":false}"#,
+    },
 ];
+
+/// Tools the app itself has to carry out (they wait on a person or on the
+/// sandbox). `execute` only validates them.
+pub fn needs_app(name: &str) -> bool {
+    matches!(name, "ask_user" | "run_js" | "check_page")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlanStatus {
+    #[serde(alias = "pending")]
+    Todo,
+    #[serde(alias = "in_progress")]
+    Doing,
+    #[serde(alias = "completed")]
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanItem {
+    pub text: String,
+    pub status: PlanStatus,
+}
+
+pub fn parse_plan(args: &Value) -> Option<Vec<PlanItem>> {
+    let items: Vec<PlanItem> = serde_json::from_value(args.get("items")?.clone()).ok()?;
+    let items: Vec<PlanItem> = items.into_iter().filter(|i| !i.text.trim().is_empty()).take(20).collect();
+    (!items.is_empty()).then_some(items)
+}
+
+/// The checklist in force: the last `update_plan` that went through.
+pub fn latest_plan(events: &[crate::events::Event]) -> Option<Vec<PlanItem>> {
+    use crate::events::{visible, EventKind};
+    let all = visible(events);
+    let done = all.iter().rev().find_map(|e| match &e.kind {
+        EventKind::ToolResult { name, ok: true, call_id, .. } if name == "update_plan" => Some(call_id.as_str()),
+        _ => None,
+    })?;
+    all.iter().rev().find_map(|e| match &e.kind {
+        EventKind::AssistantMessage { tool_calls, .. } => tool_calls.iter().find(|c| c.id == done).and_then(|c| parse_plan(&c.args())),
+        _ => None,
+    })
+}
+
+/// `ask_user` arguments: the question and its options.
+pub fn parse_question(args: &Value) -> Option<(String, Vec<String>)> {
+    let q = args.get("question")?.as_str()?.trim();
+    let options = args
+        .get("options")
+        .and_then(|o| o.as_array())
+        .map(|o| o.iter().filter_map(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).take(5).collect())
+        .unwrap_or_default();
+    (!q.is_empty()).then(|| (truncate(q, 1000), options))
+}
 
 pub fn spec(name: &str) -> Option<&'static ToolSpec> {
     REGISTRY.iter().find(|s| s.name == name)
@@ -97,7 +189,7 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     /// Raw JSON argument string, exactly as the model produced it.
-    pub arguments: String,
+    pub arguments: Arc<str>,
 }
 
 impl ToolCall {
@@ -108,16 +200,26 @@ impl ToolCall {
     /// Short human label: `write_file · index.html`.
     pub fn headline(&self) -> String {
         let args = self.args();
-        let target = args
-            .get("path")
-            .or_else(|| args.get("query"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let target = target_of(&args);
         if target.is_empty() {
             self.name.clone()
         } else {
-            format!("{} · {}", self.name, truncate(target, 48))
+            format!("{} · {}", self.name, truncate(&target, 48))
         }
+    }
+}
+
+/// What a call is about, in a few words: its path, query, question or the
+/// first line of its code.
+pub fn target_of(args: &Value) -> String {
+    for key in ["path", "query", "question", "code"] {
+        if let Some(v) = args.get(key).and_then(|v| v.as_str()) {
+            return v.trim().lines().next().unwrap_or("").to_string();
+        }
+    }
+    match parse_plan(args) {
+        Some(p) => format!("{} of {} done", p.iter().filter(|i| i.status == PlanStatus::Done).count(), p.len()),
+        None => String::new(),
     }
 }
 
@@ -144,6 +246,34 @@ pub fn truncate(s: &str, max: usize) -> String {
         out.push('…');
         out
     }
+}
+
+const READ_LINES: usize = 400;
+
+/// Numbered lines from `offset`, whole lines only, within the output limit.
+/// Says how to read on when the file goes further.
+fn read_part(content: &str, offset: usize, limit: usize) -> ToolOutcome {
+    let total = content.lines().count();
+    let from = offset.max(1);
+    if total > 0 && from > total {
+        return fail(format!("the file has {total} lines"));
+    }
+    let mut out = String::new();
+    let mut last = from - 1;
+    for (i, l) in content.lines().enumerate().skip(from - 1).take(limit.clamp(1, 2000)) {
+        let row = format!("{:>4}  {l}\n", i + 1);
+        if !out.is_empty() && out.len() + row.len() > MAX_OUTPUT_CHARS - 120 {
+            break;
+        }
+        out.push_str(&row);
+        last = i + 1;
+    }
+    out.truncate(out.trim_end_matches('\n').len());
+    if last < total || from > 1 {
+        out.push_str(&format!("\n(lines {from}-{last} of {total}"));
+        out.push_str(&if last < total { format!("; read on with offset {})", last + 1) } else { ")".to_string() });
+    }
+    ToolOutcome { ok: true, output: out, edit: None }
 }
 
 /// Execute a call against the workspace. Pure: returns the edit to log; the
@@ -178,13 +308,8 @@ pub fn execute(call: &ToolCall, ws: &Workspace) -> ToolOutcome {
             Ok(p) => match ws.get(&p) {
                 None => fail(format!("{p}: no such file")),
                 Some(content) => {
-                    let numbered: Vec<String> = content
-                        .lines()
-                        .take(400)
-                        .enumerate()
-                        .map(|(i, l)| format!("{:>4}  {l}", i + 1))
-                        .collect();
-                    ToolOutcome { ok: true, output: numbered.join("\n"), edit: None }
+                    let num = |k: &str| args.get(k).and_then(|v| v.as_u64()).map(|n| n as usize);
+                    read_part(content, num("offset").unwrap_or(1), num("limit").unwrap_or(READ_LINES))
                 }
             },
         },
@@ -224,7 +349,7 @@ pub fn execute(call: &ToolCall, ws: &Workspace) -> ToolOutcome {
                 ToolOutcome {
                     ok: true,
                     output: format!("{verb} {p} ({} lines)", content.lines().count()),
-                    edit: Some(FileEdit { path: p, before, after: Some(content.to_string()) }),
+                    edit: Some(FileEdit { path: p, before, after: Some(Arc::from(content)) }),
                 }
             }
         },
@@ -246,11 +371,60 @@ pub fn execute(call: &ToolCall, ws: &Workspace) -> ToolOutcome {
                         ToolOutcome {
                             ok: true,
                             output: format!("edited {p}"),
-                            edit: Some(FileEdit { path: p, before: Some(before), after: Some(after) }),
+                            edit: Some(FileEdit { path: p, before: Some(before), after: Some(Arc::from(after)) }),
                         }
                     }
                 }
             }
+        },
+        "multi_edit" => match path() {
+            Err(e) => e,
+            Ok(p) => {
+                let Some(edits) = args.get("edits").and_then(|v| v.as_array()).filter(|e| !e.is_empty()) else {
+                    return fail("missing `edits`");
+                };
+                let Some(before) = ws.get(&p).cloned() else {
+                    return fail(format!("{p}: no such file"));
+                };
+                let mut text = before.to_string();
+                for (i, e) in edits.iter().enumerate() {
+                    let (Some(search), Some(replace)) = (arg_str(e, "search"), arg_str(e, "replace")) else {
+                        return fail(format!("edit {}: missing `search` or `replace`", i + 1));
+                    };
+                    text = match apply_search_replace(&text, search, replace) {
+                        Ok(t) => t,
+                        Err(why) => return fail(format!("{p}: edit {} of {}: {why}. Nothing was changed.", i + 1, edits.len())),
+                    };
+                }
+                if text.len() > MAX_FILE_BYTES {
+                    return fail("file too large for the phone workspace (200 KB max)");
+                }
+                ToolOutcome {
+                    ok: true,
+                    output: format!("edited {p} ({} changes)", edits.len()),
+                    edit: Some(FileEdit { path: p, before: Some(before), after: Some(Arc::from(text)) }),
+                }
+            }
+        },
+        "update_plan" => match parse_plan(&args) {
+            None => fail("`items` must be a list of {text, status: todo | doing | done}"),
+            Some(items) => {
+                let done = items.iter().filter(|i| i.status == PlanStatus::Done).count();
+                ToolOutcome { ok: true, output: format!("plan shown: {done} of {} done", items.len()), edit: None }
+            }
+        },
+        "ask_user" => match parse_question(&args) {
+            None => fail("missing `question`"),
+            Some(_) => ToolOutcome { ok: true, output: String::new(), edit: None },
+        },
+        "run_js" => match arg_str(&args, "code").filter(|c| !c.trim().is_empty()) {
+            None => fail("missing `code`"),
+            Some(_) => ToolOutcome { ok: true, output: String::new(), edit: None },
+        },
+        "check_page" => match path() {
+            Err(e) => e,
+            Ok(p) if ws.get(&p).is_none() => fail(format!("{p}: no such file")),
+            Ok(_) => ToolOutcome { ok: true, output: String::new(), edit: None },
         },
         "delete_file" => match path() {
             Err(e) => e,
@@ -323,7 +497,7 @@ impl ToolCallAccumulator {
             .map(|(i, s)| ToolCall {
                 id: s.0.clone().unwrap_or_else(|| format!("call_{turn_salt}_{i}")),
                 name: s.1.clone(),
-                arguments: if s.2.trim().is_empty() { "{}".into() } else { s.2.clone() },
+                arguments: if s.2.trim().is_empty() { "{}".into() } else { Arc::from(s.2.as_str()) },
             })
             .collect()
     }
@@ -334,7 +508,7 @@ mod tests {
     use super::*;
 
     fn call(name: &str, args: Value) -> ToolCall {
-        ToolCall { id: "c1".into(), name: name.into(), arguments: args.to_string() }
+        ToolCall { id: "c1".into(), name: name.into(), arguments: Arc::from(args.to_string()) }
     }
 
     #[test]
@@ -385,7 +559,44 @@ mod tests {
         assert_eq!(calls[0].id, "call_a");
         assert_eq!(calls[0].args()["path"], "a");
         assert_eq!(calls[1].id, "call_t9_1");
-        assert_eq!(calls[1].arguments, "{}");
+        assert_eq!(&*calls[1].arguments, "{}");
         assert_eq!(calls[0].headline(), "write_file · a");
+    }
+
+    #[test]
+    fn long_files_read_in_parts() {
+        let mut ws = Workspace::default();
+        ws.files.insert("big.txt".into(), (1..=1000).map(|i| format!("line number {i}\n")).collect::<String>().into());
+        let a = execute(&call("read_file", json!({"path":"big.txt"})), &ws);
+        assert!(a.output.contains("   1  line number 1\n"));
+        let next: usize = a.output.rsplit("offset ").next().unwrap().trim_end_matches(')').parse().unwrap();
+        let b = execute(&call("read_file", json!({"path":"big.txt","offset":next,"limit":5})), &ws);
+        assert!(b.output.starts_with(&format!("{next:>4}  line number {next}")), "{}", b.output);
+        assert!(a.output.chars().count() <= MAX_OUTPUT_CHARS);
+        assert!(!execute(&call("read_file", json!({"path":"big.txt","offset":5000})), &ws).ok);
+        // A short file reads exactly as it always did: no footer.
+        ws.files.insert("s.txt".into(), "one\ntwo".into());
+        assert_eq!(execute(&call("read_file", json!({"path":"s.txt"})), &ws).output, "   1  one\n   2  two");
+    }
+
+    #[test]
+    fn multi_edit_is_all_or_nothing() {
+        let mut ws = Workspace::default();
+        ws.files.insert("a.js".into(), "let a = 1;\nlet b = 2;\n".into());
+        let ok = execute(&call("multi_edit", json!({"path":"a.js","edits":[{"search":"a = 1","replace":"a = 10"},{"search":"b = 2","replace":"b = 20"}]})), &ws);
+        assert_eq!(ok.edit.unwrap().after.as_deref(), Some("let a = 10;\nlet b = 20;\n"));
+        let bad = execute(&call("multi_edit", json!({"path":"a.js","edits":[{"search":"a = 1","replace":"x"},{"search":"zzz","replace":"y"}]})), &ws);
+        assert!(!bad.ok && bad.edit.is_none() && bad.output.contains("edit 2 of 2"), "{}", bad.output);
+    }
+
+    #[test]
+    fn plan_and_question_arguments() {
+        let plan = json!({"items":[{"text":"Build","status":"done"},{"text":"Test","status":"in_progress"}]});
+        assert_eq!(parse_plan(&plan).unwrap()[1].status, PlanStatus::Doing);
+        assert!(execute(&call("update_plan", plan.clone()), &Workspace::default()).output.contains("1 of 2"));
+        assert_eq!(target_of(&plan), "1 of 2 done");
+        assert!(!execute(&call("update_plan", json!({"items":[]})), &Workspace::default()).ok);
+        assert_eq!(parse_question(&json!({"question":"Which?","options":["A"," ","B"]})).unwrap().1, vec!["A", "B"]);
+        assert!(!execute(&call("check_page", json!({"path":"none.html"})), &Workspace::default()).ok);
     }
 }

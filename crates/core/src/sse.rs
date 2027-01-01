@@ -17,12 +17,16 @@ impl SseParser {
     /// Feed a decoded chunk; appends any complete events' data payloads.
     pub fn feed(&mut self, chunk: &str, events: &mut Vec<String>) {
         self.buf.push_str(chunk);
-        while let Some((block, consumed)) = self.next_event_block() {
-            if let Some(data) = parse_block(&block) {
+        // Walk the buffer once and drop what was used at the end, so a chunk
+        // carrying many frames is not shifted down once per frame.
+        let mut from = 0;
+        while let Some((end, next)) = next_boundary(&self.buf[from..]) {
+            if let Some(data) = parse_block(&self.buf[from..from + end]) {
                 events.push(data);
             }
-            self.buf.drain(..consumed);
+            from += next;
         }
+        self.buf.drain(..from);
     }
 
     /// Flush a trailing block that never saw a blank-line terminator (a
@@ -37,34 +41,21 @@ impl SseParser {
             events.push(data);
         }
     }
-
-    /// Find the earliest event-boundary in the buffer; returns the block
-    /// before it and how many bytes to consume (including the boundary).
-    fn next_event_block(&self) -> Option<(String, usize)> {
-        let bytes = self.buf.as_bytes();
-        let mut best: Option<(usize, usize)> = None; // (position, boundary_len)
-        for pattern in [b"\n\n".as_slice(), b"\r\n\r\n".as_slice(), b"\r\r".as_slice()] {
-            if let Some(pos) = find_sub(bytes, pattern) {
-                let better = match best {
-                    Some((bp, _)) if bp <= pos => false,
-                    _ => true,
-                };
-                if better {
-                    best = Some((pos, pattern.len()));
-                }
-            }
-        }
-        best.map(|(pos, len)| (self.buf[..pos].to_string(), pos + len))
-    }
 }
 
-fn find_sub(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
+/// The earliest event boundary: where the block ends and where the next one
+/// starts.
+fn next_boundary(buf: &str) -> Option<(usize, usize)> {
+    let b = buf.as_bytes();
+    for i in 0..b.len() {
+        match b[i] {
+            b'\n' if b.get(i + 1) == Some(&b'\n') => return Some((i, i + 2)),
+            b'\r' if b[i..].starts_with(b"\r\n\r\n") => return Some((i, i + 4)),
+            b'\r' if b.get(i + 1) == Some(&b'\r') => return Some((i, i + 2)),
+            _ => {}
+        }
     }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    None
 }
 
 /// Extract the joined `data:` payload of one event block, or None for blocks
@@ -106,7 +97,10 @@ pub fn delta_content(data: &str) -> Option<String> {
 
 /// `error.message` if the payload is an in-stream error object.
 pub fn error_message(data: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(data).ok()?;
+    error_of(&serde_json::from_str(data).ok()?)
+}
+
+pub fn error_of(value: &serde_json::Value) -> Option<String> {
     value
         .get("error")
         .and_then(|e| e.get("message"))
@@ -122,14 +116,39 @@ pub struct ChunkDelta {
     pub reasoning: Option<String>,
     pub tool_calls: Vec<crate::tools::ToolCallFragment>,
     pub finish_reason: Option<String>,
+    /// Token counts and cost; upstream sends them once, near the end.
+    pub usage: Option<crate::events::Usage>,
+}
+
+fn usage_of(value: &serde_json::Value) -> Option<crate::events::Usage> {
+    let u = value.get("usage").filter(|u| u.is_object())?;
+    let n = |k: &str| u.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+    Some(crate::events::Usage {
+        prompt: n("prompt_tokens"),
+        completion: n("completion_tokens"),
+        cached: u.get("prompt_tokens_details").and_then(|d| d.get("cached_tokens")).and_then(|v| v.as_u64()).unwrap_or(0),
+        cost: u.get("cost").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        ..Default::default()
+    })
 }
 
 /// Parse one OpenRouter SSE `data:` payload (streaming chat chunk).
 pub fn parse_chunk(data: &str) -> Option<ChunkDelta> {
-    let value: serde_json::Value = serde_json::from_str(data).ok()?;
-    let choice = value.get("choices")?.get(0)?;
+    parse_chunk_value(&serde_json::from_str(data).ok()?)
+}
+
+/// Same, from a payload that is already parsed. The stream reader parses each
+/// frame once and hands it here and to `error_of`.
+pub fn parse_chunk_value(value: &serde_json::Value) -> Option<ChunkDelta> {
+    let usage = usage_of(value);
+    let Some(choice) = value.get("choices").and_then(|c| c.get(0)) else {
+        // The usage frame can come with an empty `choices` list.
+        return usage.map(|u| ChunkDelta { usage: Some(u), ..Default::default() });
+    };
+    let text = |from: &str| choice.get(from).and_then(|d| d.get("content")).and_then(|c| c.as_str()).map(str::to_string);
     let mut out = ChunkDelta {
-        content: delta_content(data),
+        content: text("delta").or_else(|| text("message")),
+        usage,
         finish_reason: choice.get("finish_reason").and_then(|f| f.as_str()).map(str::to_string),
         ..Default::default()
     };
@@ -168,9 +187,66 @@ pub fn model_ids(models_json: &str) -> Option<Vec<String>> {
     Some(ids)
 }
 
+/// One entry of the model list, for the picker.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: String,
+    /// Context window in tokens (0 = not given).
+    pub context: u64,
+    /// US dollars per million tokens, in and out.
+    pub price: Option<(f64, f64)>,
+    pub tools: bool,
+    pub vision: bool,
+}
+
+pub fn model_list(models_json: &str) -> Option<Vec<ModelInfo>> {
+    let value: serde_json::Value = serde_json::from_str(models_json).ok()?;
+    let has = |v: Option<&serde_json::Value>, what: &str| v.and_then(|v| v.as_array()).is_some_and(|a| a.iter().any(|x| x.as_str() == Some(what)));
+    let mut out: Vec<ModelInfo> = Vec::new();
+    for m in value.get("data")?.as_array()? {
+        let Some(id) = m.get("id").and_then(|v| v.as_str()) else { continue };
+        let price = |k: &str| m.get("pricing").and_then(|p| p.get(k)).and_then(|v| v.as_str()).and_then(|v| v.parse::<f64>().ok()).filter(|v| *v >= 0.0).map(|v| v * 1e6);
+        out.push(ModelInfo {
+            id: id.to_string(),
+            name: m.get("name").and_then(|v| v.as_str()).unwrap_or(id).to_string(),
+            context: m.get("context_length").and_then(|v| v.as_u64()).unwrap_or(0),
+            price: price("prompt").zip(price("completion")),
+            tools: has(m.get("supported_parameters"), "tools"),
+            vision: has(m.get("architecture").and_then(|a| a.get("input_modalities")), "image"),
+        });
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_and_model_list() {
+        let u = parse_chunk(r#"{"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":30,"cost":0.0021,"prompt_tokens_details":{"cached_tokens":100}}}"#).unwrap().usage.unwrap();
+        assert_eq!((u.prompt, u.completion, u.cached, u.cost), (120, 30, 100, 0.0021));
+        let l = model_list(r#"{"data":[{"id":"a/b","name":"B","context_length":200000,"pricing":{"prompt":"0.000003","completion":"0.000015"},"supported_parameters":["tools"],"architecture":{"input_modalities":["text","image"]}},{"id":"c/d"}]}"#).unwrap();
+        assert!(l[0].tools && l[0].vision && l[0].context == 200_000);
+        assert!((l[0].price.unwrap().1 - 15.0).abs() < 1e-9);
+        assert_eq!((l[1].name.as_str(), l[1].price), ("c/d", None));
+    }
+
+    #[test]
+    fn many_frames_split_anywhere() {
+        let frames: String = (0..50).map(|i| format!("data: {{\"n\":{i}}}{}", ["\n\n", "\r\n\r\n", "\r\r"][i % 3])).collect();
+        for size in [1, 2, 3, 7, 1000] {
+            let mut p = SseParser::new();
+            let mut out = Vec::new();
+            for c in frames.as_bytes().chunks(size) {
+                p.feed(std::str::from_utf8(c).unwrap(), &mut out);
+            }
+            p.finish(&mut out);
+            assert_eq!(out.len(), 50, "chunks of {size}");
+            assert_eq!(out[49], "{\"n\":49}");
+        }
+    }
 
     fn collect(chunks: &[&str]) -> Vec<String> {
         let mut parser = SseParser::new();

@@ -5,27 +5,37 @@
 //! `edit/undo` event reverted (Aider's "undo is a first-class action",
 //! ported as a log event instead of a git commit).
 
-use crate::events::{Event, EventKind};
+use crate::events::{visible, Event, EventKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub const MAX_FILE_BYTES: usize = 200 * 1024;
 pub const MAX_FILES: usize = 64;
 
 /// One file change. `before`/`after` of `None` mean "absent" (create /
-/// delete).
+/// delete). File bodies are shared (`Arc<str>`): the log, the transcript and
+/// the derived workspace all point at the same bytes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileEdit {
     pub path: String,
     #[serde(default)]
-    pub before: Option<String>,
+    pub before: Option<Arc<str>>,
     #[serde(default)]
-    pub after: Option<String>,
+    pub after: Option<Arc<str>>,
+}
+
+/// The file edit an event carries, whoever made it (a tool or the user).
+pub fn edit_of(event: &Event) -> Option<&FileEdit> {
+    match &event.kind {
+        EventKind::ToolResult { edit: Some(edit), .. } | EventKind::WorkspaceEdit { edit } => Some(edit),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Workspace {
-    pub files: BTreeMap<String, String>,
+    pub files: BTreeMap<String, Arc<str>>,
 }
 
 impl Workspace {
@@ -33,26 +43,29 @@ impl Workspace {
     pub fn derive(events: &[Event]) -> Self {
         let undone = undone_set(events);
         let mut files = BTreeMap::new();
-        for event in events {
-            if let EventKind::ToolResult { edit: Some(edit), .. } = &event.kind {
-                if undone.contains(&event.seq) {
-                    continue;
+        for event in visible(events) {
+            let Some(edit) = edit_of(event) else { continue };
+            if undone.contains(&event.seq) {
+                continue;
+            }
+            match &edit.after {
+                Some(content) => {
+                    files.insert(edit.path.clone(), content.clone());
                 }
-                match &edit.after {
-                    Some(content) => {
-                        files.insert(edit.path.clone(), content.clone());
-                    }
-                    None => {
-                        files.remove(&edit.path);
-                    }
+                None => {
+                    files.remove(&edit.path);
                 }
             }
         }
         Workspace { files }
     }
 
-    pub fn get(&self, path: &str) -> Option<&String> {
+    pub fn get(&self, path: &str) -> Option<&Arc<str>> {
         self.files.get(path)
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.files.values().map(|c| c.len()).sum()
     }
 
     pub fn total_lines(&self) -> usize {
@@ -61,8 +74,8 @@ impl Workspace {
 }
 
 pub fn undone_set(events: &[Event]) -> BTreeSet<u64> {
-    events
-        .iter()
+    visible(events)
+        .into_iter()
         .filter_map(|e| match e.kind {
             EventKind::EditUndo { edit_seq } => Some(edit_seq),
             _ => None,
@@ -78,19 +91,15 @@ pub fn can_undo(events: &[Event], edit_seq: u64) -> bool {
     if undone.contains(&edit_seq) {
         return false;
     }
-    let Some(path) = events.iter().find_map(|e| match &e.kind {
-        EventKind::ToolResult { edit: Some(edit), .. } if e.seq == edit_seq => Some(edit.path.clone()),
-        _ => None,
-    }) else {
+    let live = visible(events);
+    let Some(path) = live.iter().find(|e| e.seq == edit_seq).and_then(|e| edit_of(e)).map(|e| e.path.as_str()) else {
         return false;
     };
-    let latest = events
+    let latest = live
         .iter()
         .filter(|e| !undone.contains(&e.seq))
-        .filter_map(|e| match &e.kind {
-            EventKind::ToolResult { edit: Some(edit), .. } if edit.path == path => Some(e.seq),
-            _ => None,
-        })
+        .filter(|e| edit_of(e).is_some_and(|edit| edit.path == path))
+        .map(|e| e.seq)
         .max();
     latest == Some(edit_seq)
 }
@@ -131,6 +140,29 @@ pub fn apply_search_replace(content: &str, search: &str, replace: &str) -> Resul
     }
 }
 
+/// Net change per file between two points of one log: what the workspace was
+/// with only the edits before `from_seq`, and what it is now. Files that ended
+/// up as they started are left out.
+pub fn net_changes(events: &[Event], from_seq: u64) -> Vec<FileEdit> {
+    let undone = undone_set(events);
+    let mut before = Workspace::default();
+    for e in visible(events).into_iter().filter(|e| e.seq < from_seq && !undone.contains(&e.seq)) {
+        if let Some(edit) = edit_of(e) {
+            match &edit.after {
+                Some(c) => before.files.insert(edit.path.clone(), c.clone()),
+                None => before.files.remove(&edit.path),
+            };
+        }
+    }
+    let now = Workspace::derive(events);
+    let paths: BTreeSet<&String> = before.files.keys().chain(now.files.keys()).collect();
+    paths
+        .into_iter()
+        .filter(|p| before.files.get(*p) != now.files.get(*p))
+        .map(|p| FileEdit { path: p.clone(), before: before.files.get(p).cloned(), after: now.files.get(p).cloned() })
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffTag {
     Same,
@@ -149,39 +181,47 @@ pub struct DiffLine {
 pub fn line_diff(before: &str, after: &str) -> Vec<DiffLine> {
     let a: Vec<&str> = before.lines().collect();
     let b: Vec<&str> = after.lines().collect();
-    if a.len() * b.len() > 250_000 {
-        let mut out: Vec<DiffLine> = a.iter().map(|l| DiffLine { tag: DiffTag::Del, text: l.to_string() }).collect();
-        out.extend(b.iter().map(|l| DiffLine { tag: DiffTag::Add, text: l.to_string() }));
-        return out;
-    }
-    let (n, m) = (a.len(), b.len());
-    let mut lcs = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            lcs[i][j] = if a[i] == b[j] {
-                lcs[i + 1][j + 1] + 1
+    let line = |tag: DiffTag, l: &str| DiffLine { tag, text: l.to_string() };
+    // Most edits touch a few lines: peel off what both ends share first, so
+    // the quadratic part only sees the changed middle.
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let (ma, mb) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
+    let mut out: Vec<DiffLine> = a[..head].iter().map(|l| line(DiffTag::Same, l)).collect();
+    let (n, m) = (ma.len(), mb.len());
+    if n * m > 250_000 || n == 0 || m == 0 {
+        out.extend(ma.iter().map(|l| line(DiffTag::Del, l)));
+        out.extend(mb.iter().map(|l| line(DiffTag::Add, l)));
+    } else {
+        let w = m + 1;
+        let mut lcs = vec![0u32; (n + 1) * w];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                lcs[i * w + j] = if ma[i] == mb[j] {
+                    lcs[(i + 1) * w + j + 1] + 1
+                } else {
+                    lcs[(i + 1) * w + j].max(lcs[i * w + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if ma[i] == mb[j] {
+                out.push(line(DiffTag::Same, ma[i]));
+                i += 1;
+                j += 1;
+            } else if lcs[(i + 1) * w + j] >= lcs[i * w + j + 1] {
+                out.push(line(DiffTag::Del, ma[i]));
+                i += 1;
             } else {
-                lcs[i + 1][j].max(lcs[i][j + 1])
-            };
+                out.push(line(DiffTag::Add, mb[j]));
+                j += 1;
+            }
         }
+        out.extend(ma[i..].iter().map(|l| line(DiffTag::Del, l)));
+        out.extend(mb[j..].iter().map(|l| line(DiffTag::Add, l)));
     }
-    let (mut i, mut j) = (0, 0);
-    let mut out = Vec::new();
-    while i < n && j < m {
-        if a[i] == b[j] {
-            out.push(DiffLine { tag: DiffTag::Same, text: a[i].to_string() });
-            i += 1;
-            j += 1;
-        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
-            out.push(DiffLine { tag: DiffTag::Del, text: a[i].to_string() });
-            i += 1;
-        } else {
-            out.push(DiffLine { tag: DiffTag::Add, text: b[j].to_string() });
-            j += 1;
-        }
-    }
-    out.extend(a[i..].iter().map(|l| DiffLine { tag: DiffTag::Del, text: l.to_string() }));
-    out.extend(b[j..].iter().map(|l| DiffLine { tag: DiffTag::Add, text: l.to_string() }));
+    out.extend(a[a.len() - tail..].iter().map(|l| line(DiffTag::Same, l)));
     out
 }
 
@@ -237,8 +277,8 @@ mod tests {
                 output: String::new(),
                 edit: Some(FileEdit {
                     path: path.into(),
-                    before: before.map(str::to_string),
-                    after: after.map(str::to_string),
+                    before: before.map(Arc::from),
+                    after: after.map(Arc::from),
                 }),
             },
         }
@@ -252,12 +292,12 @@ mod tests {
             result(3, "b.txt", None, Some("bee")),
         ];
         let ws = Workspace::derive(&events);
-        assert_eq!(ws.get("a.txt").map(String::as_str), Some("two"));
+        assert_eq!(ws.get("a.txt").map(|c| &**c), Some("two"));
         assert!(can_undo(&events, 2));
         assert!(!can_undo(&events, 1), "older edit under a newer one is not undoable");
         events.push(Event { seq: 4, at: 0.0, kind: EventKind::EditUndo { edit_seq: 2 } });
         let ws = Workspace::derive(&events);
-        assert_eq!(ws.get("a.txt").map(String::as_str), Some("one"));
+        assert_eq!(ws.get("a.txt").map(|c| &**c), Some("one"));
         assert!(!can_undo(&events, 2), "already undone");
         assert!(can_undo(&events, 1), "now the latest live edit");
         events.push(Event { seq: 5, at: 0.0, kind: EventKind::EditUndo { edit_seq: 1 } });

@@ -1,0 +1,11 @@
+{
+  "name": "harness-wasm-tests",
+  "private": true,
+  "type": "module",
+  "description": "Test-only dependencies. Nothing here ships: dist/harness.html is built by scripts/pack-single-html.mjs.",
+  "devDependencies": {
+    "fake-indexeddb": "^6.0.0",
+    "jsdom": "^26.0.0",
+    "playwright-core": "^1.59.1"
+  }
+}

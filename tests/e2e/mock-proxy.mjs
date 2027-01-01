@@ -10,6 +10,7 @@
 //   resume note       → continuation text
 //   "bulk files"      → 5 steps, each write_file of ~190 KB (storage quota test)
 //   "delete index"    → delete_file(index.html) (delete preview on the card)
+//   "long essay N"    → N markdown-heavy tokens with no delay (streaming speed)
 //   anything else     → a Markdown-rich answer (list, table, code)
 // Auth: like the real proxy, /api/chat answers 401 unless the bearer is
 // "demo-token" (the e2e profile's token).
@@ -121,6 +122,16 @@ function scenario(body) {
   if (lower.indexOf('delete index') >= 0) {
     return { delay: 20, frames: words('Okay — I left index.html in place.').map(function (w) { return chunk({ content: w }); }) };
   }
+  const essay = /long essay (\d+)/.exec(lower);
+  if (essay) {
+    const n = Number(essay[1]);
+    const frames = [];
+    for (let i = 0; i < n; i++) {
+      const w = i % 40 === 0 ? (i ? '\n\n' : '') + '## Part ' + (i / 40 + 1) + '\n\n' : i % 40 === 20 ? '\n\n- **point** ' : i % 7 === 0 ? '`code` ' : 'word' + i + ' ';
+      frames.push(chunk({ content: w }));
+    }
+    return { delay: -1, frames: frames };
+  }
   if (lower.indexOf('slow story') >= 0) {
     return { delay: 140, frames: words(STORY).map(function (w) { return chunk({ content: w }); }) };
   }
@@ -171,6 +182,11 @@ export function startMock(port, htmlPath) {
         (function tick() {
           if (closed) return;
           if (i >= plan.frames.length) { res.end('data: [DONE]\n\n'); return; }
+          if (plan.delay < 0) { // as fast as the socket takes it, one frame per write
+            for (let k = 0; k < 4 && i < plan.frames.length; k++) res.write(plan.frames[i++]);
+            setImmediate(tick);
+            return;
+          }
           res.write(plan.frames[i++]);
           setTimeout(tick, plan.delay);
         })();

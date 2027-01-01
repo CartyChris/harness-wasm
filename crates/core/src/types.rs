@@ -1,12 +1,16 @@
 //! Session/message model shared across the client. Kept free of any
 //! framework so the pure logic stays host-testable.
 
+use crate::events::Event;
 use serde::{Deserialize, Serialize};
 
 pub const KIND_USER: &str = "user";
 pub const KIND_ASSISTANT: &str = "assistant";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// On disk (see `SessionDisk`) the record keeps the exact Stage 3 shape, with
+/// newer event kinds in a separate `ext` array that older builds ignore.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(from = "SessionDisk")]
 pub struct Session {
     pub id: String,
     pub title: String,
@@ -16,16 +20,91 @@ pub struct Session {
     /// Stage-2-shaped mirror (`with_legacy_mirror`) so a rollback to the
     /// Stage 2 build still parses and shows every chat; Stage 3 ignores it
     /// whenever `events` is non-empty. Always serialized: Stage 2 requires it.
-    #[serde(default)]
     pub messages: Vec<Message>,
-    /// Append-only event log — the source of truth (DESIGN.md §4).
+    /// Append-only event log: the source of truth (DESIGN.md §4).
+    pub events: Vec<Event>,
+    /// Kept at the top of the chat list.
+    pub pinned: bool,
+    /// Records from a newer build that this one cannot read. Carried along
+    /// untouched so opening a chat here never drops them.
+    pub unknown: Vec<serde_json::Value>,
+}
+
+/// What is read from storage and exports.
+#[derive(Deserialize)]
+struct SessionDisk {
+    id: String,
+    title: String,
+    updated_at: f64,
     #[serde(default)]
-    pub events: Vec<crate::events::Event>,
+    messages: Vec<Message>,
+    #[serde(default)]
+    events: Vec<Event>,
+    #[serde(default)]
+    ext: Vec<serde_json::Value>,
+    #[serde(default)]
+    pinned: bool,
+}
+
+impl From<SessionDisk> for Session {
+    fn from(d: SessionDisk) -> Self {
+        let mut events = d.events;
+        let mut unknown = Vec::new();
+        for raw in d.ext {
+            match serde_json::from_value::<Event>(raw.clone()) {
+                Ok(e) => events.push(e),
+                Err(_) => unknown.push(raw),
+            }
+        }
+        // Stable: an already ordered log (every old record) stays as it is.
+        events.sort_by_key(|e| e.seq);
+        Session { id: d.id, title: d.title, updated_at: d.updated_at, messages: d.messages, events, pinned: d.pinned, unknown }
+    }
+}
+
+impl Serialize for Session {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        struct Part<'a>(&'a [Event], bool);
+        impl Serialize for Part<'_> {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.collect_seq(self.0.iter().filter(|e| e.kind.is_ext() == self.1))
+            }
+        }
+        struct Ext<'a>(&'a Session);
+        impl Serialize for Ext<'_> {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq;
+                let mut seq = s.serialize_seq(None)?;
+                for e in self.0.events.iter().filter(|e| e.kind.is_ext()) {
+                    seq.serialize_element(e)?;
+                }
+                for v in &self.0.unknown {
+                    seq.serialize_element(v)?;
+                }
+                seq.end()
+            }
+        }
+        let has_ext = !self.unknown.is_empty() || self.events.iter().any(|e| e.kind.is_ext());
+        let mut out = s.serialize_struct("Session", 5 + usize::from(has_ext) + usize::from(self.pinned))?;
+        out.serialize_field("id", &self.id)?;
+        out.serialize_field("title", &self.title)?;
+        out.serialize_field("updated_at", &self.updated_at)?;
+        out.serialize_field("messages", &self.messages)?;
+        out.serialize_field("events", &Part(&self.events, false))?;
+        if has_ext {
+            out.serialize_field("ext", &Ext(self))?;
+        }
+        if self.pinned {
+            out.serialize_field("pinned", &true)?;
+        }
+        out.end()
+    }
 }
 
 impl Session {
     pub fn new(id: String, title: String, at: f64) -> Self {
-        Session { id, title, updated_at: at, messages: Vec::new(), events: Vec::new() }
+        Session { id, title, updated_at: at, ..Default::default() }
     }
 
     /// Append one event (the only mutator of the log). Returns its seq.
@@ -112,8 +191,10 @@ pub fn merge_local_and_stored(
 /// Stage-2-shaped view of an event log: one user message per prompt and one
 /// assistant message per (non-retried) turn, text only. Lossy by design; it
 /// exists so an older build can still read storage, never to be read back.
-pub fn legacy_mirror(events: &[crate::events::Event]) -> Vec<Message> {
-    use crate::events::{EventKind, Outcome};
+pub fn legacy_mirror(events: &[Event]) -> Vec<Message> {
+    use crate::events::{visible, EventKind, Outcome};
+    let all = visible(events);
+    let events = &all[..];
     let retried: std::collections::BTreeSet<&str> = events
         .iter()
         .filter_map(|e| match &e.kind {
@@ -126,7 +207,7 @@ pub fn legacy_mirror(events: &[crate::events::Event]) -> Vec<Message> {
     let mut open: Option<(String, usize, usize)> = None;
     for e in events {
         match &e.kind {
-            EventKind::UserMessage { id, text } => out.push(Message::user(id.clone(), text.clone())),
+            EventKind::UserMessage { id, text, .. } => out.push(Message::user(id.clone(), text.clone())),
             EventKind::TurnStart { turn, model, .. } => {
                 if retried.contains(turn.as_str()) {
                     open = None;
@@ -300,12 +381,12 @@ mod tests {
         struct Stage2Session { id: String, title: String, updated_at: f64, messages: Vec<Message> }
 
         let mut s = Session::new("s1".into(), "Tip".into(), 1.0);
-        s.append(EventKind::UserMessage { id: "u1".into(), text: "build it".into() }, 1.0);
-        s.append(EventKind::TurnStart { turn: "t1".into(), model: "x-ai/grok-4.7".into(), mode: ApprovalMode::Ask, retry_of: None }, 1.0);
+        s.append(EventKind::UserMessage { images: vec![], id: "u1".into(), text: "build it".into() }, 1.0);
+        s.append(EventKind::TurnStart { turn: "t1".into(), model: "x-ai/grok-4.7".into(), mode: ApprovalMode::Ask, retry_of: None, plan: false }, 1.0);
         s.append(EventKind::TurnEnd { turn: "t1".into(), outcome: Outcome::Failed { reason: "offline".into() } }, 1.0);
-        s.append(EventKind::TurnStart { turn: "t2".into(), model: "x-ai/grok-4.7".into(), mode: ApprovalMode::Ask, retry_of: Some("t1".into()) }, 1.0);
-        s.append(EventKind::AssistantMessage { turn: "t2".into(), step: 0, text: "On it.".into(), tool_calls: vec![], partial: false }, 1.0);
-        s.append(EventKind::AssistantMessage { turn: "t2".into(), step: 1, text: "Done.".into(), tool_calls: vec![], partial: false }, 1.0);
+        s.append(EventKind::TurnStart { turn: "t2".into(), model: "x-ai/grok-4.7".into(), mode: ApprovalMode::Ask, retry_of: Some("t1".into()), plan: false }, 1.0);
+        s.append(EventKind::AssistantMessage { turn: "t2".into(), step: 0, text: "On it.".into(), tool_calls: vec![], partial: false, reasoning: String::new() }, 1.0);
+        s.append(EventKind::AssistantMessage { turn: "t2".into(), step: 1, text: "Done.".into(), tool_calls: vec![], partial: false, reasoning: String::new() }, 1.0);
         s.append(EventKind::TurnEnd { turn: "t2".into(), outcome: Outcome::Done }, 1.0);
 
         let raw = serde_json::to_string(&vec![s.with_legacy_mirror()]).unwrap();
@@ -326,9 +407,9 @@ mod tests {
         use crate::permissions::ApprovalMode;
         use std::collections::HashMap;
         let mut full = Session::new("a".into(), "A".into(), 10.0);
-        full.append(EventKind::UserMessage { id: "u1".into(), text: "hi".into() }, 10.0);
-        full.append(EventKind::TurnStart { turn: "t1".into(), model: "m".into(), mode: ApprovalMode::Ask, retry_of: None }, 10.0);
-        full.append(EventKind::AssistantMessage { turn: "t1".into(), step: 1, text: "yo".into(), tool_calls: vec![], partial: false }, 10.0);
+        full.append(EventKind::UserMessage { images: vec![], id: "u1".into(), text: "hi".into() }, 10.0);
+        full.append(EventKind::TurnStart { turn: "t1".into(), model: "m".into(), mode: ApprovalMode::Ask, retry_of: None, plan: false }, 10.0);
+        full.append(EventKind::AssistantMessage { turn: "t1".into(), step: 1, text: "yo".into(), tool_calls: vec![], partial: false, reasoning: String::new() }, 10.0);
         full.append(EventKind::TurnEnd { turn: "t1".into(), outcome: Outcome::Done }, 10.0);
         let stored: HashMap<String, Session> = [("a".to_string(), full.clone())].into();
 
@@ -353,7 +434,7 @@ mod tests {
 
         // 3. A newer FULL local copy (fallback mode) replaces the stored one.
         let mut newer = full.clone();
-        newer.append(EventKind::UserMessage { id: "u3".into(), text: "new".into() }, 50.0);
+        newer.append(EventKind::UserMessage { images: vec![], id: "u3".into(), text: "new".into() }, 50.0);
         let out = merge_local_and_stored(vec![newer.clone()], stored.clone(), 100.0);
         assert_eq!(out[0].events, newer.events);
 
