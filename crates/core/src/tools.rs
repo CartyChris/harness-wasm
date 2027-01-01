@@ -284,7 +284,7 @@ pub fn execute(call: &ToolCall, ws: &Workspace) -> ToolOutcome {
     };
     let args: Value = match serde_json::from_str(if call.arguments.trim().is_empty() { "{}" } else { &call.arguments }) {
         Ok(v) => v,
-        Err(_) => return fail("arguments are not valid JSON"),
+        Err(_) => return fail("arguments are not valid JSON; if the reply was cut off, write the file in smaller parts"),
     };
     let path = || -> Result<String, ToolOutcome> {
         let raw = arg_str(&args, "path").ok_or_else(|| fail("missing `path`"))?;

@@ -411,6 +411,24 @@ pub fn open_chat(ctx: &AppCtx, id: &str) {
     ctx.pinned.set(true);
 }
 
+/// Take a chat off the list; if it was open, another one opens. Returns where
+/// it was and the chat itself. Does not save.
+pub fn drop_chat(ctx: &AppCtx, id: &str) -> Option<(usize, Session)> {
+    let at = ctx.sessions.with_untracked(|s| s.iter().position(|s| s.id == id))?;
+    let mut gone = None;
+    ctx.sessions.update(|all| gone = Some(all.remove(at)));
+    if ctx.current_id.get_untracked() == id {
+        let next = ctx.sessions.with_untracked(|s| s.first().map(|s| s.id.clone())).unwrap_or_else(|| {
+            let fresh = Session::new(storage::uid("s"), NEW_CHAT_TITLE.to_string(), storage::now_ms());
+            let id = fresh.id.clone();
+            ctx.sessions.update(|s| s.push(fresh));
+            id
+        });
+        open_chat(ctx, &next);
+    }
+    gone.map(|g| (at, g))
+}
+
 /// Remember the unsent text of the open chat.
 pub fn keep_draft(ctx: &AppCtx) {
     let id = ctx.current_id.get_untracked();

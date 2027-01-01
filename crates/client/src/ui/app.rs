@@ -106,6 +106,7 @@ pub fn App(boot: storage::Boot) -> impl IntoView {
         storage::flush(&ctx);
     });
     shortcuts(ctx);
+    storage::follow_other_windows(ctx);
     ctx.wide.set(kit::watch_media("(min-width: 900px)", move |m| {
         ctx.wide.set(m);
         ctx.drawer_open.set(false);

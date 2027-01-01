@@ -427,6 +427,7 @@ fn stage(sessions: &[Session], first_migration: bool) -> (Result<(), String>, Op
 /// Async half: commit the IndexedDB delta.
 async fn commit(job: Option<IdbJob>) -> Result<(), String> {
     let Some((db, puts, deletes)) = job else { return Ok(()) };
+    let ids: Vec<&str> = puts.iter().map(|(k, _)| k).chain(&deletes).filter_map(|k| k.strip_prefix("s:")).collect();
     if let Err(err) = idb::write(&db, &puts, &deletes).await {
         // Forget the stamps so the next save retries these sessions.
         WRITTEN.with(|w| {
@@ -439,7 +440,42 @@ async fn commit(job: Option<IdbJob>) -> Result<(), String> {
         });
         return Err(err);
     }
+    if !ids.is_empty() {
+        crate::kit::tell_windows(&ids.join("\n"));
+    }
     Ok(())
+}
+
+/// Two windows of Harness share one database. Take over what the other one
+/// saved, so neither shows an old chat nor writes an old copy over a new one.
+pub fn follow_other_windows(ctx: AppCtx) {
+    crate::kit::on_other_window(move |ids| {
+        wasm_bindgen_futures::spawn_local(async move {
+            let Some(db) = idb::handle() else { return };
+            for id in ids.split('\n') {
+                let working = || ctx.live.with_untracked(|l| l.as_ref().is_some_and(|l| l.session_id == id));
+                let Ok(raw) = idb::get(&db, &idb::session_key(id)).await else { continue };
+                if working() {
+                    continue; // this window is writing to it right now
+                }
+                let Some(raw) = raw else {
+                    WRITTEN.with(|w| w.borrow_mut().remove(id));
+                    crate::state::drop_chat(&ctx, id);
+                    continue;
+                };
+                let Ok(new) = serde_json::from_str::<Session>(&raw) else { continue };
+                let at = ctx.sessions.with_untracked(|all| all.iter().position(|s| s.id == id));
+                if at.is_some_and(|i| ctx.sessions.with_untracked(|all| all[i].updated_at > new.updated_at || stamp(&all[i]) == stamp(&new))) {
+                    continue;
+                }
+                WRITTEN.with(|w| w.borrow_mut().insert(id.to_string(), stamp(&new)));
+                ctx.sessions.update(|all| match at {
+                    Some(i) => all[i] = new,
+                    None => all.insert(0, new),
+                });
+            }
+        });
+    });
 }
 
 async fn persist(sessions: &[Session], first_migration: bool) -> Result<(), String> {

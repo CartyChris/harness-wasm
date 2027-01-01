@@ -54,6 +54,8 @@ impl NetError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Done,
+    /// The model hit its own length limit in the middle of the reply.
+    CutShort,
     Cancelled,
 }
 
@@ -146,6 +148,8 @@ pub async fn stream_chat(
     decode_options.set_stream(true);
     let mut parser = SseParser::new();
     let mut events: Vec<String> = Vec::new();
+    let mut finish: Option<String> = None;
+    let ended = |finish: &Option<String>| if finish.as_deref() == Some("length") { Outcome::CutShort } else { Outcome::Done };
 
     loop {
         let read = match JsFuture::from(reader.read()).await {
@@ -178,14 +182,15 @@ pub async fn stream_chat(
         parser.feed(&chunk, &mut events);
         for data in events.drain(..) {
             if data == "[DONE]" {
-                return Ok(Outcome::Done);
+                return Ok(ended(&finish));
             }
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else { continue };
             if let Some(message) = sse::error_of(&value) {
                 let code = value["error"]["code"].as_u64().unwrap_or(0) as u16;
                 return Err(NetError::Api { status: 200, upstream: code, message, wait: None });
             }
-            if let Some(chunk) = sse::parse_chunk_value(&value) {
+            if let Some(mut chunk) = sse::parse_chunk_value(&value) {
+                finish = chunk.finish_reason.take().or(finish);
                 on_chunk(chunk);
             }
         }
@@ -194,11 +199,18 @@ pub async fn stream_chat(
     // Stream ended without [DONE]; flush any trailing event.
     parser.finish(&mut events);
     for data in events {
-        if let Some(chunk) = sse::parse_chunk(&data) {
+        if let Some(mut chunk) = sse::parse_chunk(&data) {
+            finish = chunk.finish_reason.take().or(finish);
             on_chunk(chunk);
         }
     }
-    Ok(Outcome::Done)
+    if finish.is_none() {
+        // Neither "[DONE]" nor a reason to stop: something on the way closed
+        // the connection (a server time limit does this). Half a reply must
+        // not pass for a whole one.
+        return Err(NetError::Unreachable("stream dropped: it ended early".to_string()));
+    }
+    Ok(ended(&finish))
 }
 
 /// Fetch the model list (best-effort; a failure never touches the locked

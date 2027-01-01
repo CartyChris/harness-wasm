@@ -21,6 +21,9 @@ use std::rc::Rc;
 const WAITS: [u32; 3] = [2, 5, 12];
 /// Dropped streams picked up again within one step.
 const RECONNECTS: usize = 2;
+/// Replies cut off by the model's length limit that are carried on.
+const CARRY_ONS: usize = 4;
+const CUT: &str = "length limit";
 pub(super) const LOST: &str = "connection lost";
 
 /// Collects one step and shows it at most once per frame.
@@ -187,14 +190,23 @@ async fn run(ctx: &AppCtx, place: (String, String, u32), body: &serde_json::Valu
 
 /// Count down before another try. False when the user stopped it.
 async fn wait(ctx: &AppCtx, secs: u32, why: &str, abort: &web_sys::AbortController) -> bool {
-    for left in (1..=secs).rev() {
-        ctx.stream.note.set(Some(format!("{why}. Trying again in {left} s")));
-        for _ in 0..10 {
-            if abort.signal().aborted() {
-                return false;
-            }
-            kit::sleep(100).await;
+    // By the clock, not by counting sleeps: a tab in the background gets its
+    // timers a second apart, later a minute apart.
+    let end = js_sys::Date::now() + f64::from(secs) * 1000.0;
+    let mut shown = 0;
+    loop {
+        let left = ((end - js_sys::Date::now()) / 1000.0).ceil() as i32;
+        if left <= 0 {
+            break;
         }
+        if left != shown {
+            shown = left;
+            ctx.stream.note.set(Some(format!("{why}. Trying again in {left} s")));
+        }
+        if abort.signal().aborted() {
+            return false;
+        }
+        kit::sleep(100).await;
     }
     ctx.stream.note.set(None);
     !abort.signal().aborted()
@@ -254,8 +266,30 @@ pub(super) async fn stream_step(ctx: &AppCtx, session_id: &str, turn: &str, step
             return false;
         }
 
+        // How often this step was already picked up again for this reason.
+        let picked_up = |why: &str| {
+            with_events(ctx, session_id, |e| {
+                e.iter()
+                    .rev()
+                    .take_while(|e| !matches!(&e.kind, EventKind::AssistantMessage { turn: t, partial: false, .. } if t == turn))
+                    .filter(|e| matches!(&e.kind, EventKind::TurnPause { turn: t, reason } if t == turn && reason == why))
+                    .count()
+            })
+        };
+        if matches!(s.result, Ok(NetOutcome::CutShort)) {
+            if s.text.is_empty() && s.calls.is_empty() {
+                tell(ctx, "Stopped early");
+                return end(Outcome::Interrupted { reason: "The model reached its length limit before it said anything. Less thinking effort in Settings can help.".into() });
+            }
+            if s.calls.is_empty() && picked_up(CUT) < CARRY_ONS {
+                settle(&s.text, &s.thinking, Vec::new(), true);
+                append(EventKind::TurnPause { turn: turn.to_string(), reason: CUT.into() });
+                append(EventKind::TurnResume { turn: turn.to_string() });
+                return true; // the loop asks for the rest of this step
+            }
+        }
         let err = match s.result {
-            Ok(NetOutcome::Done) => {
+            Ok(NetOutcome::Done | NetOutcome::CutShort) => {
                 settle(&s.text, &s.thinking, std::mem::take(&mut s.calls), false);
                 return true;
             }
@@ -280,13 +314,7 @@ pub(super) async fn stream_step(ctx: &AppCtx, session_id: &str, turn: &str, step
         // Words already on screen: keep them and carry on from there.
         if !s.text.is_empty() {
             settle(&s.text, &s.thinking, Vec::new(), true);
-            let picked_up = with_events(ctx, session_id, |e| {
-                e.iter()
-                    .rev()
-                    .take_while(|e| !matches!(&e.kind, EventKind::AssistantMessage { turn: t, partial: false, .. } if t == turn))
-                    .filter(|e| matches!(&e.kind, EventKind::TurnPause { turn: t, reason } if t == turn && reason == LOST))
-                    .count()
-            });
+            let picked_up = picked_up(LOST);
             if err.is_passing() && picked_up < RECONNECTS && ctx.prefs.with_untracked(|p| p.reconnect) {
                 append(EventKind::TurnPause { turn: turn.to_string(), reason: LOST.into() });
                 ctx.stream.clear(); // the text is in the log now
@@ -406,7 +434,7 @@ async fn compact_part(ctx: &AppCtx, session_id: &str, focus: &str) -> (Compacted
     let s = run(ctx, (session_id.to_string(), String::new(), 0), &body, &abort).await;
     let out = match s.result {
         Ok(NetOutcome::Cancelled) => Compacted::Stopped,
-        Ok(NetOutcome::Done) if !s.text.trim().is_empty() => {
+        Ok(NetOutcome::Done | NetOutcome::CutShort) if !s.text.trim().is_empty() => {
             append_event(
                 ctx,
                 session_id,
@@ -414,7 +442,7 @@ async fn compact_part(ctx: &AppCtx, session_id: &str, focus: &str) -> (Compacted
             );
             Compacted::Yes
         }
-        Ok(NetOutcome::Done) => Compacted::Failed("the model sent nothing".into()),
+        Ok(_) => Compacted::Failed("the model sent nothing".into()),
         Err(e) => Compacted::Failed(e.words()),
     };
     finish(ctx);

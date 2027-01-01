@@ -662,6 +662,9 @@ noscript p {
   .composer-row .chip { padding: 0 8px; }
   .composer-row.is-acting :is(.log-chip, .mode-name) { display: none; }
 }
+@media (max-width: 345px) {
+  .composer-row .chip-unit { display: none; }
+}
 @media (min-width: 720px) {
   .composer-row.is-full .chip-unit { display: inline; }
   .composer-row.is-acting :is(.add-chip, .files-chip) { display: inline-flex; }
@@ -1089,6 +1092,7 @@ textarea.field-input { resize: vertical; line-height: 1.45; }
 /* workspace sheet */
 .files-sheet { height: 88%; }
 .files-sheet .seg { flex: none; }
+.files-sheet .seg + .seg { margin-top: 8px; }
 .file-row { border: 1px solid var(--line-soft); border-radius: 14px; }
 .file-open { width: 100%; justify-content: space-between; gap: 10px; padding: 0 12px; border-radius: 14px; text-align: left; }
 .file-acts { display: flex; gap: 2px; padding: 0 4px 4px; }

@@ -22,6 +22,11 @@ extern "C" {
     #[wasm_bindgen(js_namespace = harnessKit, js_name = matches)]
     pub fn matches_media(query: &str) -> bool;
     #[wasm_bindgen(js_namespace = harnessKit)]
+    fn listen(on_saved: &js_sys::Function);
+    /// Tell other windows of this app which chats were just saved.
+    #[wasm_bindgen(js_namespace = harnessKit, js_name = tell)]
+    pub fn tell_windows(ids: &str);
+    #[wasm_bindgen(js_namespace = harnessKit)]
     fn frame(run: &js_sys::Function);
     #[wasm_bindgen(js_namespace = harnessKit, js_name = keepAwake)]
     pub fn keep_awake(on: bool);
@@ -97,6 +102,13 @@ pub fn watch_media(query: &str, on_change: impl Fn(bool) + 'static) -> bool {
     let now = media(query, cb.as_ref().unchecked_ref());
     cb.forget();
     now
+}
+
+/// Hear which chats another window of this app saved.
+pub fn on_other_window(f: impl Fn(String) + 'static) {
+    let cb = Closure::wrap(Box::new(f) as Box<dyn Fn(String)>);
+    listen(cb.as_ref().unchecked_ref());
+    cb.forget();
 }
 
 /// Run before the next paint (or soon, when the page is in the background).

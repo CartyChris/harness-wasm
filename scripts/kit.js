@@ -189,6 +189,16 @@
     else requestAnimationFrame(run);
   };
 
+  // --------------------------------------------------------- other windows
+  // Each window tells the others which chats it saved.
+  var channel = null;
+  kit.listen = function (onSaved) {
+    if (typeof BroadcastChannel !== 'function') return;
+    channel = new BroadcastChannel('harness');
+    channel.onmessage = function (e) { onSaved(String(e.data)); };
+  };
+  kit.tell = function (ids) { if (channel) channel.postMessage(ids); };
+
   var lock = null;
   var wantLock = false;
   function takeLock() {

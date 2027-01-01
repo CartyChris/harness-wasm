@@ -154,7 +154,16 @@ pub fn cancel(ctx: &AppCtx) {
     let waiting: Vec<String> = ctx.queue.with_untracked(|q| q.iter().filter(|(s, _)| *s == live.session_id).map(|(_, t)| t.clone()).collect());
     if !waiting.is_empty() {
         ctx.queue.update(|q| q.retain(|(s, _)| *s != live.session_id));
-        ctx.draft.update(|d| *d = [waiting.join("\n\n").as_str(), d.trim()].join("\n\n").trim().to_string());
+        let back = |d: &str| [waiting.join("\n\n").as_str(), d.trim()].join("\n\n").trim().to_string();
+        if ctx.current_id.with_untracked(|c| *c == live.session_id) {
+            ctx.draft.update(|d| *d = back(d));
+        } else {
+            ctx.drafts.update(|all| {
+                let text = back(all.get(&live.session_id).map(String::as_str).unwrap_or(""));
+                all.insert(live.session_id.clone(), text);
+            });
+            ctx.drafts.with_untracked(storage::save_drafts);
+        }
     }
     match &live.abort {
         Some(abort) => abort.abort(),
@@ -365,27 +374,18 @@ pub fn user_edit(ctx: &AppCtx, path: &str, after: Option<Arc<str>>) -> Option<u6
 
 /// Delete a chat, with a way back for a few seconds.
 pub fn delete_chat(ctx: &AppCtx, session_id: &str) {
-    let Some(at) = ctx.sessions.with_untracked(|s| s.iter().position(|s| s.id == session_id)) else { return };
     if ctx.live.with_untracked(|l| l.as_ref().is_some_and(|l| l.session_id == session_id)) {
         cancel(ctx);
     }
-    let mut gone = None;
-    ctx.sessions.update(|all| gone = Some(all.remove(at)));
-    if ctx.current_id.get_untracked() == session_id {
-        match ctx.sessions.with_untracked(|s| s.first().map(|s| s.id.clone())) {
-            Some(id) => open_chat(ctx, &id),
-            None => {
-                let fresh = Session::new(storage::uid("s"), storage::NEW_CHAT_TITLE.to_string(), storage::now_ms());
-                let id = fresh.id.clone();
-                ctx.sessions.update(|s| s.push(fresh));
-                open_chat(ctx, &id);
-            }
-        }
-    }
+    let Some((at, mut gone)) = crate::state::drop_chat(ctx, session_id) else { return };
     storage::save_sessions(ctx);
-    let (ctx, gone) = (*ctx, gone.expect("removed above"));
+    let ctx = *ctx;
     if gone.events.is_empty() {
         return;
+    }
+    // It was still working: brought back, it reads as stopped.
+    if let Some(open) = open_turn(&gone.events).filter(|o| !o.paused) {
+        gone.append(EventKind::TurnEnd { turn: open.turn, outcome: Outcome::Cancelled }, storage::now_ms());
     }
     show_undo(&ctx.clone(), "Chat deleted", move || {
         let back = gone.clone();
@@ -399,6 +399,13 @@ pub fn delete_chat(ctx: &AppCtx, session_id: &str) {
         open_chat(&ctx, &id);
         ctx.toast.set(None);
     });
+}
+
+thread_local! {
+    /// Counts the drivers started. Only the newest may write to the log: one
+    /// that was left waiting on a sandbox when the user paused and resumed
+    /// finds the number moved on.
+    static DRIVER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn spawn_drive(ctx: AppCtx, session_id: String, turn: String) {
@@ -455,6 +462,8 @@ fn turn_cost(ctx: &AppCtx, session_id: &str, turn: &str) -> f64 {
 }
 
 async fn drive(ctx: &AppCtx, session_id: &str, turn: &str) {
+    let me = DRIVER.get().wrapping_add(1);
+    DRIVER.set(me);
     let cfg = LoopConfig { max_steps: ctx.prefs.with_untracked(|p| p.max_steps).max(1) };
     let plan = with_events(ctx, session_id, |e| plan_turn(e, turn));
     let step_now = || ctx.live.with_untracked(|l| l.as_ref().map(|l| l.step).unwrap_or(1));
@@ -512,7 +521,7 @@ async fn drive(ctx: &AppCtx, session_id: &str, turn: &str) {
                 if out.ok && tools::needs_app(&call.name) {
                     out = run_sandboxed(&call, &ws).await;
                     // Stopped or paused meanwhile: the result is not wanted.
-                    if !ctx.live.with_untracked(|l| l.as_ref().is_some_and(|l| l.turn == turn)) {
+                    if DRIVER.get() != me || !ctx.live.with_untracked(|l| l.as_ref().is_some_and(|l| l.turn == turn)) {
                         return;
                     }
                 }

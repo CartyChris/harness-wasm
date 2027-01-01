@@ -103,6 +103,14 @@ pub async fn get_all(db: &IdbDatabase) -> Result<Vec<(String, String)>, String> 
         .collect())
 }
 
+/// One value, `None` when the key is not there.
+pub async fn get(db: &IdbDatabase, key: &str) -> Result<Option<String>, String> {
+    let fail = |_| "IndexedDB read failed".to_string();
+    let store = db.transaction_with_str(STORE).and_then(|tx| tx.object_store(STORE)).map_err(fail)?;
+    let value = JsFuture::from(request_promise(&store.get(&JsValue::from_str(key)).map_err(fail)?)).await.map_err(fail)?;
+    Ok(value.as_string())
+}
+
 /// One readwrite transaction: puts then deletes. Resolves when committed.
 pub async fn write(db: &IdbDatabase, puts: &[(String, String)], deletes: &[String]) -> Result<(), String> {
     if puts.is_empty() && deletes.is_empty() {

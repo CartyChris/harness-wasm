@@ -142,7 +142,7 @@ export function startMock(port, htmlPath) {
   const requests = [];
   // A test can answer a request itself: `mock.script = (body, n) => plan`,
   // where plan is { frames, delay, drop } (drop = cut the connection at the
-  // end), { status, json }, or nothing to use the scenarios above.
+  // end, quiet = end it cleanly without "[DONE]"), { status, json }, or nothing to use the scenarios above.
   const mock = { requests: requests, script: null };
   const server = createServer(function (req, res) {
     const cors = {
@@ -194,6 +194,7 @@ export function startMock(port, htmlPath) {
         res.on('close', function () { closed = true; });
         (function tick() {
           if (closed) return;
+          if (i >= plan.frames.length && plan.quiet) { res.end(); return; }
           if (i >= plan.frames.length && plan.drop) { res.destroy(); return; }
           if (i >= plan.frames.length) { res.end('data: [DONE]\n\n'); return; }
           if (plan.delay < 0) { // as fast as the socket takes it, one frame per write

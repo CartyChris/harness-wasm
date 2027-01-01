@@ -45,7 +45,8 @@ async function group(name, fn, { seed = {}, width, height, dark } = {}) {
 }
 
 const groups = [];
-const add = (...args) => groups.push(() => group(...args));
+// ONLY="two windows" runs one group.
+const add = (name, ...args) => { if (!process.env.ONLY || process.env.ONLY === name) groups.push(() => group(name, ...args)); };
 
 // ---------------------------------------------------------- steer + queue
 add('queue', async ({ open, mock }) => {
@@ -255,6 +256,59 @@ add('reconnect', async ({ open, mock }) => {
   check('reconnect: can be switched off', /dropped/.test(a.$('.turn-status').textContent) && !!a.$('.retry-btn'));
   await a.close();
 });
+
+add('cut short', async ({ open, mock }) => {
+  const a = await open();
+  let n = 0;
+  mock.script = () => {
+    n++;
+    if (n === 1) return { ...say('One, two'), quiet: true };
+    if (n === 2) return { delay: 1, frames: [...words(', three, four').map((w) => chunk({ content: w })), chunk({}, 'length')] };
+    return say(', five.');
+  };
+  await a.send('count');
+  await a.until(() => n === 3, 'both pick-ups');
+  await a.idle();
+  check('cut short: a stream that ends early or hits the length limit is carried on', /One, two, three, four, five\./.test(a.$('.msg-assistant .md').textContent), a.$('.msg-assistant').textContent);
+  n = 0;
+  await a.newChat();
+  mock.script = () => ({ delay: 1, frames: [chunk({ reasoning: 'hmm' }), chunk({}, 'length')] });
+  await a.send('think');
+  await a.idle();
+  check('cut short: only thinking, no answer: it says so', /length limit/.test(a.$('.turn-status').textContent) && !!a.$('.retry-btn'), a.$('.msg-assistant').textContent);
+  await a.close();
+});
+add('two windows', async ({ open, mock, profile }) => {
+  profile.windows = true;
+  const a = await open();
+  const b = await open();
+  mock.script = () => say('Hello from window one.');
+  await a.send('from one');
+  await a.idle();
+  await b.until(() => b.$$('.msg-user').length === 1 || b.$$('.session-row').length, 'the other window', 3000).catch(() => {});
+  await b.click('.topbar button[aria-label="Sessions"]');
+  const row = b.$$('.session-open').find((r) => /from one/.test(r.textContent));
+  check('windows: a chat written in one shows up in the other', !!row, b.$('.drawer').textContent);
+  await b.click(row);
+  check('windows: with its reply', /Hello from window one/.test(b.$('.thread').textContent));
+  await b.send('and from two');
+  await b.idle();
+  await sleep(120);
+  check('windows: and back', a.$$('.msg-user').length === 2, a.$('.thread').textContent);
+  await a.send('third');
+  await a.idle();
+  await sleep(120);
+  const saved = (await a.events()).filter((s) => s.events.some((e) => e.text === 'from one'));
+  check('windows: nothing is lost on either side', saved.length === 1 && saved[0].events.filter((e) => e.kind === 'user/message').map((e) => e.text).join() === 'from one,and from two,third', JSON.stringify(saved.map((s) => s.events.map((e) => e.kind))));
+  await b.click('.topbar button[aria-label="Sessions"]');
+  const del = b.$$('.session-row').find((r) => /from one/.test(r.textContent)).querySelector('.danger');
+  await b.click(del);
+  await b.click(del);
+  await sleep(150);
+  check('windows: deleted in one, gone in the other', !/from one/.test(a.$('.thread').textContent));
+  await a.close();
+  await b.close();
+}, {});
 
 add('limit', async ({ open, mock }) => {
   const a = await open();
