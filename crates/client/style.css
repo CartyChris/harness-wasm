@@ -79,7 +79,7 @@
   --info: #2557b8;
   --shade: rgba(40, 36, 28, 0.38);
   --shadow: rgba(60, 52, 38, 0.16);
-  --hc: #78736a; --hs: #27703d; --hn: #9a5b00; --hk: #a8352a; --hf: #2557b8; --ht: #a5461e; --ha: #7a5f00;
+  --hc: #6f6a61; --hs: #27703d; --hn: #9a5b00; --hk: #a8352a; --hf: #2557b8; --ht: #a5461e; --ha: #7a5f00;
   color-scheme: light;
 }
 /* Before the app starts there is no data-theme yet: a device set to light
@@ -652,9 +652,14 @@ noscript p {
 /* ⌘⏎ means nothing on a phone: keyboard hint only for fine pointers */
 @media (pointer: coarse) { .kbd-hint { display: none; } }
 .chip-unit { color: var(--text-faint); font-weight: 500; }
-/* 390px: while Pause/Resume is in the row, the log chip shows its number only
-   (its aria-label + title still say "Event log: N events") */
-.composer-row:has(.pause-chip, .resume-chip) .log-chip .chip-unit { display: none; }
+/* 390px: when the row fills up the units go first (each chip's label and
+   title still spell them out), then the two chips that can wait. */
+.composer-row.is-full .chip-unit { display: none; }
+.composer-row.is-acting :is(.add-chip, .files-chip) { display: none; }
+@media (min-width: 720px) {
+  .composer-row.is-full .chip-unit { display: inline; }
+  .composer-row.is-acting :is(.add-chip, .files-chip) { display: inline-flex; }
+}
 .ctx-chip.is-near { color: var(--warn); }
 .ctx-chip.is-near .chip-unit { color: var(--warn); }
 
@@ -696,7 +701,7 @@ noscript p {
 
 /* -------------------------------------------------------------- overlays */
 /* overlays unmount when closed; nothing here relies on display:none */
-.overlay { position: fixed; inset: 0; z-index: 40; display: flex; }
+.overlay { position: fixed; inset: 0; z-index: 40; display: flex; align-items: flex-end; justify-content: center; }
 .overlay-backdrop {
   position: absolute; inset: 0; background: var(--shade);
   backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px); border: none; padding: 0;
@@ -730,7 +735,7 @@ noscript p {
 .session-row.is-current { background: color-mix(in srgb, var(--accent) 14%, transparent); border-color: color-mix(in srgb, var(--accent) 32%, transparent); }
 .session-open { flex: 1; min-width: 0; justify-content: flex-start; flex-direction: column; align-items: flex-start; gap: 2px; padding: 6px 10px; }
 .session-title { font-size: 15px; color: var(--text); max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.session-meta { font-size: 12px; color: var(--text-faint); }
+.session-meta { font-size: 12px; color: var(--text-faint); max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .session-rename {
   flex: 1; min-width: 0; min-height: 44px; padding: 8px 10px; border: 1px solid var(--accent);
   border-radius: var(--radius-sm); background: var(--bg); color: var(--text); font-size: 16px;
@@ -744,7 +749,6 @@ noscript p {
 .mini-btn:active { border-color: var(--accent); }
 
 /* bottom sheets */
-.overlay:not(:has(.drawer), .is-top) { align-items: flex-end; justify-content: center; }
 .sheet {
   position: relative;
   width: min(100%, 600px);
@@ -878,7 +882,7 @@ datalist { display: none; }
 .overlay-backdrop:focus-visible { outline: none; }
 ::selection { background: color-mix(in srgb, var(--accent) 35%, transparent); }
 * { scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
-kbd { font-family: inherit; font-size: 12px; color: var(--text-faint); }
+kbd { white-space: nowrap; font-family: inherit; font-size: 12px; color: var(--text-faint); }
 
 /* markdown: nested and task lists, strike, code colors */
 .md .s { text-decoration: line-through; color: var(--text-dim); }
@@ -962,16 +966,9 @@ kbd { font-family: inherit; font-size: 12px; color: var(--text-faint); }
 .icon-plus::before, .icon-plus::after { content: ""; position: absolute; background: currentColor; border-radius: 1px; }
 .icon-plus::before { left: 0; top: 7px; width: 16px; height: 2px; }
 .icon-plus::after { left: 7px; top: 0; width: 2px; height: 16px; }
-.visually-hidden:focus-visible + *, label:has(> .visually-hidden:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+label:focus-within:has(> .visually-hidden:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
 .chip-icon.file { width: 10px; height: 13px; border: 2px solid currentColor; border-radius: 2px 5px 2px 2px; }
 .queue-btn { background: var(--accent-strong); }
-/* 390px: the units go first when the row fills up */
-.composer-row:has(.files-chip) .chip-unit, .composer-row:has(.queue-btn) .chip-unit { display: none; }
-.composer-row:has(.pause-chip, .resume-chip, .queue-btn) :is(.add-chip, .files-chip) { display: none; }
-@media (min-width: 720px) {
-  .composer-row:has(.files-chip) .chip-unit { display: inline; }
-  .composer-row:has(.pause-chip, .resume-chip, .queue-btn) :is(.add-chip, .files-chip) { display: inline-flex; }
-}
 .slash { left: 50%; transform: translateX(-50%); width: min(760px, calc(100% - 20px)); max-height: min(320px, 46vh); overflow-y: auto; animation: none; }
 .slash-name { font-family: var(--mono); font-size: 13px; color: var(--accent); min-width: 76px; }
 .menu-line { height: 1px; background: var(--line-soft); margin: 6px 8px; }
@@ -1012,6 +1009,7 @@ kbd { font-family: inherit; font-size: 12px; color: var(--text-faint); }
 .session-actions .mini-btn:not(.danger) { padding: 0; }
 .session-actions .mini-btn { background: transparent; border-color: transparent; }
 .session-actions .mini-btn.is-on { color: var(--accent); }
+.is-current .session-meta, .model-row.is-active .session-meta { color: var(--text-dim); }
 .session-row.is-live .session-meta { color: var(--accent); }
 .icon-pin { width: 12px; height: 16px; position: relative; display: inline-block; }
 .icon-pin::before { content: ""; position: absolute; left: 2px; top: 0; width: 8px; height: 8px; border: 2px solid currentColor; border-radius: 3px 3px 5px 5px; box-sizing: border-box; }
@@ -1036,7 +1034,7 @@ mark { background: color-mix(in srgb, var(--accent) 28%, transparent); color: va
 
 /* preview beside the chat */
 .dock { flex: none; width: min(46vw, 760px); display: flex; padding: 10px 10px 10px 0; }
-.dock .sheet { width: 100%; max-height: none; border-radius: 18px; border: 1px solid var(--line); box-shadow: none; animation: none; padding: 6px 12px 12px; }
+.dock .sheet.artifact-sheet { width: 100%; height: 100%; max-height: none; border-radius: 18px; border: 1px solid var(--line); box-shadow: none; animation: none; padding: 6px 12px 12px; }
 .dock.is-full { position: fixed; inset: 0; z-index: 35; width: auto; padding: 0; }
 .artifact-frame.is-phone { max-width: 390px; margin: 0 auto; }
 .artifact-sheet:not(.is-docked) .phone-btn { display: none; }
@@ -1096,6 +1094,7 @@ textarea.field-input { resize: vertical; line-height: 1.45; }
 .change .diff { margin: 0; }
 .change .diff-body { max-height: 46vh; }
 .revert-btn { margin-top: 6px; background: transparent; border: none; color: var(--danger); font-size: 13.5px; }
+.ctx-meter .secondary-btn { font-size: 14px; padding: 4px 10px; line-height: 1.25; }
 .ctx-spent { font-size: 13px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
 .log-filter { flex: none; margin-bottom: 6px; }
 .ev-kind.k-session, .ev-kind.k-context { color: var(--ok); }
@@ -1123,7 +1122,7 @@ textarea.field-input { resize: vertical; line-height: 1.45; }
 
 @media (min-width: 720px) {
   .bubble { max-width: 76%; }
-  .overlay:not(:has(.drawer), .is-top) { align-items: center; }
+  .overlay:not(.is-top) { align-items: center; }
   .sheet { border-radius: var(--radius); border-bottom: 1px solid var(--line); padding-bottom: 14px; }
   .sheet-grab { display: none; }
   .sheet-head { margin-top: 6px; }

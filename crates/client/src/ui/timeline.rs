@@ -106,7 +106,8 @@ pub fn tool_card(ctx: AppCtx, turn: String, view: ToolView) -> AnyView {
     };
     let title = spec.map(|s| s.title.to_string()).unwrap_or_else(|| view.call.name.clone());
     let args = view.call.args();
-    let target = tools::truncate(&target_of(&args), 60);
+    // A question is shown in full below its head.
+    let target = if view.call.name == "ask_user" { String::new() } else { tools::truncate(&target_of(&args), 60) };
 
     // What the live turn is doing with this very call.
     let here = {

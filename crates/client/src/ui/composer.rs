@@ -23,9 +23,10 @@ use std::sync::Arc;
 use wasm_bindgen::JsCast;
 
 const MAX_PICTURES: usize = 4;
-/// Long edge of an attached picture, in pixels. Keeps it legible for the
-/// model and small enough for the proxy and the saved chat.
-const PICTURE_SIDE: u32 = 1024;
+/// Long edge in pixels and JPEG quality, tried until the picture is small
+/// enough for four of them to pass the proxy's 1 MiB limit.
+const PICTURE_TRIES: [(u32, f64); 3] = [(1280, 0.82), (1024, 0.75), (768, 0.65)];
+const PICTURE_CHARS: usize = harness_core::context::MAX_PICTURE_CHARS / MAX_PICTURES;
 
 fn autosize(el: &web_sys::HtmlElement) {
     let style = el.style();
@@ -49,7 +50,14 @@ fn attach(ctx: AppCtx, files: Vec<web_sys::File>) {
                 show_toast(&ctx, &format!("{MAX_PICTURES} pictures at most"));
                 break;
             }
-            match kit::shrink_image(&f, PICTURE_SIDE, 0.82).await {
+            let mut best = Err(String::new());
+            for (side, quality) in PICTURE_TRIES {
+                best = kit::shrink_image(&f, side, quality).await;
+                if !best.as_ref().is_ok_and(|url| url.len() > PICTURE_CHARS) {
+                    break;
+                }
+            }
+            match best {
                 Ok(url) => ctx.pictures.update(|p| p.push(Arc::from(url))),
                 Err(why) => show_toast(&ctx, &why),
             }
@@ -196,7 +204,7 @@ pub fn Composer(ctx: AppCtx) -> impl IntoView {
     let plan_strip = move || {
         let items = ctx.facts.with(|f| f.plan.clone())?;
         let done = items.iter().filter(|i| i.status == PlanStatus::Done).count();
-        if done == items.len() && !busy.get() {
+        if !busy.get() && !paused_open.get() {
             return None;
         }
         let now = items.iter().find(|i| i.status == PlanStatus::Doing).or(items.iter().find(|i| i.status == PlanStatus::Todo));
@@ -260,6 +268,9 @@ pub fn Composer(ctx: AppCtx) -> impl IntoView {
         })
     };
 
+    let queueing = Memo::new(move |_| busy.get() && draft.with(|d| !d.trim().is_empty()));
+    // Pause, Resume or a second send button needs the room.
+    let acting = move || streaming.get() || paused_open.get() || queueing.get();
     let dragging = RwSignal::new(false);
     view! {
         <div class="composer-zone"
@@ -300,7 +311,7 @@ pub fn Composer(ctx: AppCtx) -> impl IntoView {
                     aria-controls="slash"
                     aria-activedescendant=move || (!found.with(Vec::is_empty)).then(|| format!("slash-{}", at.get()))
                 ></textarea>
-                <div class="composer-row">
+                <div class="composer-row" class:is-full=move || acting() || ctx.facts.with(|f| f.files > 0) class:is-acting=acting>
                     <label class="chip add-chip" title="Add pictures or files">
                         <span class="icon-plus" aria-hidden="true"></span>
                         <input class="visually-hidden attach-input" type="file" multiple aria-label="Add pictures or files" on:change=move |ev| {
@@ -350,7 +361,7 @@ pub fn Composer(ctx: AppCtx) -> impl IntoView {
                             <span>"Resume"</span>
                         </button>
                     </Show>
-                    <Show when=move || busy.get() && draft.with(|d| !d.trim().is_empty())>
+                    <Show when=move || queueing.get()>
                         <button class="send-btn queue-btn" aria-label="Send for the next step" on:click=move |_| submit()>
                             <span class="send-glyph" aria-hidden="true"></span>
                         </button>

@@ -376,6 +376,7 @@ dependencies = [
  "harness-proxy",
  "http-body-util",
  "reqwest",
+ "serde_json",
  "tokio",
  "tokio-stream",
  "tower",

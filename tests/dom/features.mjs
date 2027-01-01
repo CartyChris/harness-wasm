@@ -375,10 +375,22 @@ add('look', async ({ open, mock }) => {
   check('look: no script errors', a.errors.length === 0, a.errors.join(' | '));
   await a.close();
 });
-add('first run light', async ({ open }) => {
-  const a = await open();
-  await a.close();
-}, { dark: false });
+add('first run', async ({ mock }) => {
+  for (const mode of ['streamed', 'broken']) {
+    let used = 0;
+    const p = makeProfile();
+    p.dark = false;
+    const a = await boot(HTML, p, { url: 'http://127.0.0.1:' + mock.server.address().port + '/', beforeParse(w) {
+      const W = {};
+      for (const k of ['Module', 'Instance', 'Memory', 'Table', 'compile', 'instantiate', 'RuntimeError']) W[k] = WebAssembly[k];
+      W.compileStreaming = async (r) => { used++; if (mode === 'broken') throw new Error('no'); return WebAssembly.compileStreaming(r); };
+      w.WebAssembly = W;
+    } });
+    check(`start: ${mode === 'broken' ? 'falls back when the fast way fails' : 'unpacks and compiles in one go'}`, used === 1 && a.$$('.suggest').length === 4);
+    check(`look: a new profile follows a light device (${mode})`, a.document.documentElement.dataset.theme === 'light');
+    await a.close();
+  }
+});
 
 // -------------------------------------------------------------- desktop
 add('desktop', async ({ open, mock }) => {

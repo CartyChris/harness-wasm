@@ -244,13 +244,36 @@ fn options_response() -> Response {
 
 fn short_upstream_reason(status: u16) -> &'static str {
     match status {
+        400 | 422 => "the model refused this request (the chat may be too long for it, or it lacks tools or pictures)",
         401 | 403 => "upstream auth failed",
         402 => "upstream billing problem",
+        404 => "upstream does not know this model",
         408 => "upstream timeout",
+        413 => "the chat is too long for this model",
         429 => "upstream rate limit",
         500..=599 => "upstream is down",
         _ => "upstream error",
     }
+}
+
+/// What the client is told when the upstream says no: a fixed public string,
+/// the status number, and how long to wait when the upstream named a number
+/// of seconds. Never any upstream text.
+fn upstream_error(status: u16, headers: &axum::http::HeaderMap) -> Response {
+    let mut body = serde_json::json!({
+        "error": short_upstream_reason(status),
+        "upstream_status": status,
+    });
+    let wait = headers.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u32>().ok());
+    if let Some(secs) = wait {
+        body["retry_after"] = secs.min(600).into();
+    }
+    let response = Response::builder()
+        .status(StatusCode::BAD_GATEWAY)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("static response");
+    with_cors(response)
 }
 
 // ---------------------------------------------------------------------------
@@ -342,24 +365,20 @@ pub async fn chat(State(cfg): State<ProxyConfig>, req: Request) -> Response {
     let status = upstream.status();
     if !status.is_success() {
         let status_code = status.as_u16();
+        let headers = upstream.headers().clone();
         // Read (bounded) only to log a redacted excerpt; the client gets a
         // fixed public string, never upstream body bytes.
-        let upstream_body = upstream
-            .bytes()
-            .await
-            .unwrap_or_default();
+        let mut upstream = upstream;
+        let mut upstream_body = Vec::new();
+        while let Ok(Some(chunk)) = upstream.chunk().await {
+            upstream_body.extend_from_slice(&chunk);
+            if upstream_body.len() >= UPSTREAM_ERROR_BODY_LIMIT {
+                break;
+            }
+        }
         let excerpt = String::from_utf8_lossy(&upstream_body[..upstream_body.len().min(512)]).to_string();
         log_safe(&cfg, &format!("upstream {status_code}: {excerpt}"));
-        let body = serde_json::json!({
-            "error": short_upstream_reason(status_code),
-            "upstream_status": status_code,
-        });
-        let response = Response::builder()
-            .status(StatusCode::BAD_GATEWAY)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body.to_string()))
-            .expect("static response");
-        return with_cors(response);
+        return upstream_error(status_code, &headers);
     }
 
     // Stream the SSE body through chunk by chunk; never buffer the completion.
@@ -412,17 +431,9 @@ pub async fn models(State(cfg): State<ProxyConfig>, req: Request) -> Response {
     let status = upstream.status();
     if !status.is_success() {
         let status_code = status.as_u16();
+        let headers = upstream.headers().clone();
         log_safe(&cfg, &format!("upstream models {status_code}"));
-        let body = serde_json::json!({
-            "error": short_upstream_reason(status_code),
-            "upstream_status": status_code,
-        });
-        let response = Response::builder()
-            .status(StatusCode::BAD_GATEWAY)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body.to_string()))
-            .expect("static response");
-        return with_cors(response);
+        return upstream_error(status_code, &headers);
     }
 
     let content_type = upstream

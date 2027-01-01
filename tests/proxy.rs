@@ -85,6 +85,7 @@ async fn spawn_mock(state: MockState) -> url::Url {
                     ChatBehavior::Error { status, ref body } => Response::builder()
                         .status(StatusCode::from_u16(status).unwrap())
                         .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::RETRY_AFTER, "7")
                         .body(Body::from(body.clone()))
                         .unwrap(),
                 }
@@ -299,6 +300,27 @@ async fn upstream_error_body_is_never_echoed() {
     assert!(body.contains("upstream"), "{body}");
     assert!(!body.contains("sk-or-"), "key leaked: {body}");
     assert!(!body.contains(fake_upstream_key().as_str()), "key leaked: {body}");
+}
+
+#[tokio::test]
+async fn upstream_status_and_wait_are_passed_on() {
+    for (status, words) in [(429, "rate limit"), (404, "does not know this model"), (402, "billing"), (400, "refused this request")] {
+        let state = MockState {
+            hits: Arc::new(Mutex::new(Vec::new())),
+            chat: ChatBehavior::Error { status, body: "secret upstream words".into() },
+        };
+        let app = full_router(test_config(spawn_mock(state).await));
+        let resp = app
+            .oneshot(post_chat(r#"{"model":"x-ai/grok-4.7","messages":[]}"#, Some(GATE_TOKEN)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let body: serde_json::Value = serde_json::from_str(&body_string(resp.into_body()).await).unwrap();
+        assert_eq!(body["upstream_status"], status);
+        assert_eq!(body["retry_after"], 7);
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains(words) && !error.contains("secret"), "{error}");
+    }
 }
 
 #[tokio::test]

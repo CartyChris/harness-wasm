@@ -182,6 +182,28 @@ fn shorten(v: &mut serde_json::Value) {
     }
 }
 
+/// Characters of picture data one request may carry. The proxy refuses bodies
+/// over 1 MiB, and every step sends the history again.
+pub const MAX_PICTURE_CHARS: usize = 700_000;
+const PICTURE_GONE: &str = "[a picture was attached here; it is no longer sent]";
+
+/// Keep the newest pictures that fit; older ones become a line of text.
+fn limit_pictures(history: &mut [WireMessage]) {
+    let mut left = MAX_PICTURE_CHARS;
+    for m in history.iter_mut().rev() {
+        let before = m.content.images.len();
+        m.content.images.retain(|i| {
+            let fits = i.len() <= left;
+            left = if fits { left - i.len() } else { 0 };
+            fits
+        });
+        if m.content.images.len() < before {
+            let text = m.content.text.take().unwrap_or_default();
+            m.content.text = Some(format!("{text}\n{PICTURE_GONE}").trim_start().to_string());
+        }
+    }
+}
+
 /// Messages at the end that are never shortened: the step in hand.
 const KEEP_FRESH: usize = 6;
 
@@ -190,6 +212,7 @@ pub fn assemble_with(events: &[Event], ws: &Workspace, budget_tokens: usize, o: 
     let system = system_prompt(events, ws, &map, o);
     let system_tokens = estimate_tokens(system.len());
     let mut history = derive_messages(events);
+    limit_pictures(&mut history);
     // 1. Shorten old tool output and file bodies, oldest first, until it
     //    fits. The newest turn can be a long run of steps, so this reaches
     //    into it too, short of the last few messages.
@@ -297,6 +320,19 @@ pub fn plan_compaction(events: &[Event], ws: &Workspace, budget_tokens: usize, k
 mod tests {
     use super::*;
     use crate::events::{append, EventKind};
+
+    #[test]
+    fn old_pictures_stop_being_sent_once_they_add_up() {
+        let mut log = Vec::new();
+        let pic: std::sync::Arc<str> = "x".repeat(MAX_PICTURE_CHARS / 2 - 10).into();
+        for i in 0..3 {
+            append(&mut log, EventKind::UserMessage { id: format!("u{i}"), text: format!("look {i}"), images: vec![pic.clone()] }, 0.0);
+        }
+        let plan = assemble(&log, &Workspace::default(), 100_000);
+        let sent: Vec<usize> = plan.messages[1..].iter().map(|m| m.content.images.len()).collect();
+        assert_eq!(sent, [0, 1, 1]);
+        assert!(plan.messages[1].content.as_deref().unwrap().contains("no longer sent"));
+    }
 
     fn ws() -> Workspace {
         let mut ws = Workspace::default();

@@ -244,7 +244,7 @@ fn SessionRow(
                         if is_live() {
                             format!("Working · {}", plural(r.messages, "message"))
                         } else {
-                            format!("{} · {} · {time}", plural(r.messages, "message"), plural(r.events, "event"))
+                            format!("{time} · {} · {}", plural(r.messages, "message"), plural(r.events, "event"))
                         }
                     }))}</span>
                 </button>
