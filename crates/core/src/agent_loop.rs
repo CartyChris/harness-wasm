@@ -104,13 +104,13 @@ mod tests {
 
     fn base() -> Vec<Event> {
         let mut log = Vec::new();
-        append(&mut log, EventKind::UserMessage { id: "u".into(), text: "go".into() }, 0.0);
-        append(&mut log, EventKind::TurnStart { turn: "t".into(), model: "m".into(), mode: ApprovalMode::Ask, retry_of: None }, 0.0);
+        append(&mut log, EventKind::UserMessage { images: vec![], id: "u".into(), text: "go".into() }, 0.0);
+        append(&mut log, EventKind::TurnStart { turn: "t".into(), model: "m".into(), mode: ApprovalMode::Ask, retry_of: None, plan: false }, 0.0);
         log
     }
 
     fn step(log: &mut Vec<Event>, n: u32, calls: Vec<ToolCall>) {
-        append(log, EventKind::AssistantMessage { turn: "t".into(), step: n, text: String::new(), tool_calls: calls, partial: false }, 0.0);
+        append(log, EventKind::AssistantMessage { turn: "t".into(), step: n, text: String::new(), tool_calls: calls, partial: false, reasoning: String::new() }, 0.0);
     }
 
     #[test]
@@ -151,7 +151,7 @@ mod tests {
     fn pause_waits_and_resume_continues_the_same_step() {
         let cfg = LoopConfig::default();
         let mut log = base();
-        append(&mut log, EventKind::AssistantMessage { turn: "t".into(), step: 1, text: "half".into(), tool_calls: vec![], partial: true }, 0.0);
+        append(&mut log, EventKind::AssistantMessage { turn: "t".into(), step: 1, text: "half".into(), tool_calls: vec![], partial: true, reasoning: String::new() }, 0.0);
         append(&mut log, EventKind::TurnPause { turn: "t".into(), reason: "you paused".into() }, 0.0);
         assert_eq!(next_action(&log, "t", &cfg), NextAction::Wait);
         append(&mut log, EventKind::TurnResume { turn: "t".into() }, 0.0);

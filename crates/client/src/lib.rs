@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod js;
+pub mod kit;
 pub mod net;
 pub mod state;
 pub mod storage;

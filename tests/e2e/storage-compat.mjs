@@ -21,7 +21,7 @@ const S2 = '/tmp/stage2.html', S3 = '/tmp/stage3.html', S31 = join(ROOT, 'dist',
 const PORT = 8805;
 const browser = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/google-chrome', headless: true });
 let failures = 0;
-function proof(name, ok, detail) { console.log((ok ? 'PASS ' : 'FAIL ') + name + (detail ? ' — ' + detail : '')); if (!ok) failures++; }
+function proof(name, ok, detail) { console.log((ok ? 'PASS ' : 'FAIL ') + name + (detail ? ' — ' + detail : '')); if (!ok && process.env.GITHUB_ACTIONS) console.log('::error title=storage::' + name + ' — ' + String(detail || '').replace(/\n/g, ' ').slice(0, 800)); if (!ok) failures++; }
 
 async function profile() {
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });

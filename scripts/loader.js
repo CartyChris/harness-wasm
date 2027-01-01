@@ -33,6 +33,10 @@
   }
 
   function decodeBase64(text) {
+    // Built into newer browsers and several times faster than the loop.
+    if (typeof Uint8Array.fromBase64 === 'function') {
+      return Uint8Array.fromBase64(text);
+    }
     if (typeof atob !== 'function') {
       throw new Error('This browser has no atob; it cannot boot Harness.');
     }
@@ -58,6 +62,24 @@
     });
   }
 
+  function start() {
+    if (typeof wasm_bindgen.run_app !== 'function') {
+      throw new Error('The WASM module has no run_app export.');
+    }
+    wasm_bindgen.run_app();
+  }
+
+  // Unpack and compile at the same time, off the main thread. Anything that
+  // goes wrong falls back to the slower way below, which also says what is
+  // wrong with a damaged file.
+  function stream(bytes) {
+    var unpacked = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    var response = new Response(unpacked, { headers: { 'Content-Type': 'application/wasm' } });
+    return WebAssembly.compileStreaming(response).then(function (module) {
+      return wasm_bindgen({ module_or_path: module });
+    });
+  }
+
   function instantiate(bytes) {
     if (typeof wasm_bindgen !== 'function') {
       throw new Error('The wasm-bindgen glue did not load.');
@@ -68,24 +90,24 @@
           ' bytes but decoded ' + bytes.length + '.'
       );
     }
-    return wasm_bindgen({ module_or_path: bytes }).then(function () {
-      if (typeof wasm_bindgen.run_app !== 'function') {
-        throw new Error('The WASM module has no run_app export.');
-      }
-      wasm_bindgen.run_app();
-    });
+    return wasm_bindgen({ module_or_path: bytes });
   }
 
   function boot() {
     var promise;
     try {
       var bytes = decodeBase64(BASE64);
-      promise = ENCODING === 'gzip' ? gunzip(bytes) : Promise.resolve(bytes);
+      var slow = function () {
+        return Promise.resolve(ENCODING === 'gzip' ? gunzip(bytes) : bytes).then(instantiate);
+      };
+      var fast = ENCODING === 'gzip' && typeof wasm_bindgen === 'function' &&
+        typeof DecompressionStream === 'function' && typeof WebAssembly.compileStreaming === 'function';
+      promise = fast ? stream(bytes).then(null, slow) : slow();
     } catch (error) {
       showInitError(error && error.message ? error.message : String(error));
       return;
     }
-    promise.then(instantiate).then(null, function (error) {
+    promise.then(start).then(null, function (error) {
       showInitError(error && error.message ? error.message : String(error));
     });
   }

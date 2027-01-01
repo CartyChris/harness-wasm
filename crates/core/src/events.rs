@@ -12,9 +12,10 @@
 use crate::permissions::ApprovalMode;
 use crate::tools::ToolCall;
 use crate::types::Message;
-use crate::workspace::{undone_set, FileEdit};
+use crate::workspace::{edit_of, undone_set, FileEdit};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub const RESUME_NOTE: &str =
     "Continue your previous reply exactly where it stopped. Do not repeat anything you already wrote.";
@@ -52,7 +53,13 @@ pub enum Outcome {
 #[serde(tag = "kind")]
 pub enum EventKind {
     #[serde(rename = "user/message")]
-    UserMessage { id: String, text: String },
+    UserMessage {
+        id: String,
+        text: String,
+        /// Pictures sent with the message, as `data:` URLs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Arc<str>>,
+    },
     #[serde(rename = "turn/start")]
     TurnStart {
         turn: String,
@@ -61,6 +68,9 @@ pub enum EventKind {
         mode: ApprovalMode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retry_of: Option<String>,
+        /// Plan first: writes stay blocked and the model is asked for a plan.
+        #[serde(default, skip_serializing_if = "is_false")]
+        plan: bool,
     },
     /// A settled model step. `partial` = the stream stopped early (pause,
     /// cancel, drop); partial steps never carry tool calls.
@@ -73,6 +83,10 @@ pub enum EventKind {
         tool_calls: Vec<ToolCall>,
         #[serde(default)]
         partial: bool,
+        /// Thinking text the model streamed before this step. Shown folded
+        /// away; never sent back.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        reasoning: String,
     },
     #[serde(rename = "tool/decision")]
     ToolDecision { turn: String, call_id: String, allow: bool, by: DecisionBy },
@@ -94,9 +108,91 @@ pub enum EventKind {
     TurnEnd { turn: String, outcome: Outcome },
     #[serde(rename = "edit/undo")]
     EditUndo { edit_seq: u64 },
+
+    // --- kinds added in Stage 4; kept in the session's `ext` array -------
+    /// The user edited or resent an earlier message: everything from
+    /// `to_seq` up to this event is set aside (still in the log).
+    #[serde(rename = "session/rewind")]
+    Rewind { to_seq: u64 },
+    /// Everything up to `upto_seq` is carried as this summary from now on.
+    #[serde(rename = "context/compact")]
+    Compact { upto_seq: u64, summary: String, model: String, before_tokens: usize },
+    /// Tokens, cost and time of one settled model step.
+    #[serde(rename = "turn/usage")]
+    Usage { turn: String, step: u32, #[serde(flatten)] usage: Usage },
+    /// A model failed and the turn moved on to the next one in the list.
+    #[serde(rename = "turn/fallback")]
+    Fallback { turn: String, from: String, to: String, reason: String },
+    /// Pages a model step drew on, from the web search OpenRouter runs.
+    #[serde(rename = "turn/sources")]
+    Sources { turn: String, step: u32, links: Vec<Link> },
+    /// A message the user sent while the turn was running; the model reads
+    /// it before its next step.
+    #[serde(rename = "user/steer")]
+    Steer { turn: String, id: String, text: String },
+    /// A file the user added, changed or removed by hand.
+    #[serde(rename = "workspace/edit")]
+    WorkspaceEdit { edit: FileEdit },
+}
+
+/// One cited page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Link {
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    #[serde(default)]
+    pub prompt: u64,
+    #[serde(default)]
+    pub completion: u64,
+    #[serde(default)]
+    pub cached: u64,
+    /// US dollars, when the upstream reports it.
+    #[serde(default)]
+    pub cost: f64,
+    /// Wall time of the step and time to its first token, in ms.
+    #[serde(default)]
+    pub ms: f64,
+    #[serde(default)]
+    pub first_ms: f64,
+}
+
+impl Usage {
+    pub fn add(&mut self, o: &Usage) {
+        self.prompt += o.prompt;
+        self.completion += o.completion;
+        self.cached += o.cached;
+        self.cost += o.cost;
+        self.ms += o.ms;
+        if self.first_ms == 0.0 {
+            self.first_ms = o.first_ms;
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.prompt == 0 && self.completion == 0
+    }
+
+    /// Output tokens per second after the first token.
+    pub fn speed(&self) -> Option<f64> {
+        let secs = (self.ms - self.first_ms) / 1000.0;
+        (self.completion > 1 && secs > 0.05).then(|| self.completion as f64 / secs)
+    }
 }
 
 impl EventKind {
+    pub fn user(id: String, text: String) -> Self {
+        EventKind::UserMessage { id, text, images: Vec::new() }
+    }
+
     /// The durable event name (DeepSeek-style `domain/verb`).
     pub fn name(&self) -> &'static str {
         match self {
@@ -109,7 +205,29 @@ impl EventKind {
             EventKind::TurnResume { .. } => "turn/resume",
             EventKind::TurnEnd { .. } => "turn/end",
             EventKind::EditUndo { .. } => "edit/undo",
+            EventKind::Rewind { .. } => "session/rewind",
+            EventKind::Compact { .. } => "context/compact",
+            EventKind::Usage { .. } => "turn/usage",
+            EventKind::Fallback { .. } => "turn/fallback",
+            EventKind::Sources { .. } => "turn/sources",
+            EventKind::Steer { .. } => "user/steer",
+            EventKind::WorkspaceEdit { .. } => "workspace/edit",
         }
+    }
+
+    /// Kinds an older build does not know. They are stored beside the log,
+    /// not in it, so that build still opens the chat.
+    pub fn is_ext(&self) -> bool {
+        matches!(
+            self,
+            EventKind::Rewind { .. }
+                | EventKind::Compact { .. }
+                | EventKind::Usage { .. }
+                | EventKind::Fallback { .. }
+                | EventKind::Sources { .. }
+                | EventKind::Steer { .. }
+                | EventKind::WorkspaceEdit { .. }
+        )
     }
 
     pub fn turn(&self) -> Option<&str> {
@@ -120,7 +238,11 @@ impl EventKind {
             | EventKind::ToolResult { turn, .. }
             | EventKind::TurnPause { turn, .. }
             | EventKind::TurnResume { turn }
-            | EventKind::TurnEnd { turn, .. } => Some(turn),
+            | EventKind::TurnEnd { turn, .. }
+            | EventKind::Usage { turn, .. }
+            | EventKind::Fallback { turn, .. }
+            | EventKind::Sources { turn, .. }
+            | EventKind::Steer { turn, .. } => Some(turn),
             _ => None,
         }
     }
@@ -129,11 +251,17 @@ impl EventKind {
     pub fn summary(&self) -> String {
         use crate::tools::truncate;
         match self {
-            EventKind::UserMessage { text, .. } => truncate(text.trim(), 70),
-            EventKind::TurnStart { model, mode, retry_of, .. } => match retry_of {
-                Some(old) => format!("{model} · {} · retry of {old}", mode.label()),
-                None => format!("{model} · {}", mode.label()),
-            },
+            EventKind::UserMessage { text, images, .. } => {
+                let pics = if images.is_empty() { String::new() } else { format!("[{} picture(s)] ", images.len()) };
+                format!("{pics}{}", truncate(text.trim(), 70))
+            }
+            EventKind::TurnStart { model, mode, retry_of, plan, .. } => {
+                let mode = if *plan { "Plan" } else { mode.label() };
+                match retry_of {
+                    Some(old) => format!("{model} · {mode} · retry of {old}"),
+                    None => format!("{model} · {mode}"),
+                }
+            }
             EventKind::AssistantMessage { step, text, tool_calls, partial, .. } => {
                 let mut s = format!("step {step}");
                 if !text.is_empty() {
@@ -177,6 +305,25 @@ impl EventKind {
                 Outcome::StepLimit => "step limit reached".into(),
             },
             EventKind::EditUndo { edit_seq } => format!("undo edit #{edit_seq}"),
+            EventKind::Rewind { to_seq } => format!("back to before #{to_seq}"),
+            EventKind::Compact { upto_seq, summary, before_tokens, .. } => {
+                format!("#1 to #{upto_seq} summed up · {before_tokens} tok before · {} chars now", summary.chars().count())
+            }
+            EventKind::Usage { step, usage, .. } => {
+                let mut s = format!("step {step} · {} in · {} out", usage.prompt, usage.completion);
+                if usage.cost > 0.0 {
+                    s.push_str(&format!(" · ${:.4}", usage.cost));
+                }
+                s
+            }
+            EventKind::Sources { links, .. } => format!("{} page(s) cited", links.len()),
+            EventKind::Fallback { from, to, reason, .. } => format!("{from} → {to} · {}", truncate(reason, 40)),
+            EventKind::Steer { text, .. } => truncate(text.trim(), 70),
+            EventKind::WorkspaceEdit { edit } => match (&edit.before, &edit.after) {
+                (None, _) => format!("you added {}", edit.path),
+                (_, None) => format!("you removed {}", edit.path),
+                _ => format!("you edited {}", edit.path),
+            },
         }
     }
 }
@@ -193,12 +340,36 @@ pub fn append(events: &mut Vec<Event>, kind: EventKind, at: f64) -> u64 {
     seq
 }
 
+/// The events still in force: a `session/rewind` sets aside everything from
+/// its `to_seq` up to itself. Borrowed, so the common case costs one pass.
+pub fn visible(events: &[Event]) -> Vec<&Event> {
+    let rewinds: Vec<(u64, u64)> = events
+        .iter()
+        .filter_map(|e| match e.kind {
+            EventKind::Rewind { to_seq } => Some((to_seq, e.seq)),
+            _ => None,
+        })
+        .collect();
+    if rewinds.is_empty() {
+        return events.iter().collect();
+    }
+    events.iter().filter(|e| !rewinds.iter().any(|(from, to)| (*from..=*to).contains(&e.seq))).collect()
+}
+
+/// The summary in force and the last event it covers.
+pub fn active_summary(events: &[Event]) -> Option<(&str, u64)> {
+    visible(events).into_iter().rev().find_map(|e| match &e.kind {
+        EventKind::Compact { upto_seq, summary, .. } => Some((summary.as_str(), *upto_seq)),
+        _ => None,
+    })
+}
+
 // --- model history ----------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireFunction {
     pub name: String,
-    pub arguments: String,
+    pub arguments: Arc<str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -210,24 +381,62 @@ pub struct WireToolCall {
 }
 
 /// OpenAI-compatible chat message (what `/api/chat` forwards upstream).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// `content` is a plain string, or a list of parts when pictures ride along.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WireMessage {
     pub role: String,
-    pub content: Option<String>,
+    #[serde(serialize_with = "content_parts")]
+    pub content: Content,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<WireToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Content {
+    pub text: Option<String>,
+    pub images: Vec<Arc<str>>,
+}
+
+impl Content {
+    pub fn as_deref(&self) -> Option<&str> {
+        self.text.as_deref()
+    }
+}
+
+fn content_parts<S: serde::Serializer>(c: &Content, s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    if c.images.is_empty() {
+        return c.text.serialize(s);
+    }
+    let mut seq = s.serialize_seq(Some(c.images.len() + 1))?;
+    if let Some(t) = c.text.as_deref().filter(|t| !t.is_empty()) {
+        seq.serialize_element(&serde_json::json!({ "type": "text", "text": t }))?;
+    }
+    for url in &c.images {
+        seq.serialize_element(&serde_json::json!({ "type": "image_url", "image_url": { "url": &**url } }))?;
+    }
+    seq.end()
+}
+
+/// What one picture is counted as in the context estimate (4 chars a token).
+const IMAGE_CHARS: usize = 4_000;
+
 impl WireMessage {
     pub fn text(role: &str, content: impl Into<String>) -> Self {
-        WireMessage { role: role.into(), content: Some(content.into()), tool_calls: Vec::new(), tool_call_id: None }
+        WireMessage {
+            role: role.into(),
+            content: Content { text: Some(content.into()), images: Vec::new() },
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
     }
 
     /// Rough size for context budgeting (chars of content + call args).
     pub fn chars(&self) -> usize {
         self.content.as_deref().map(str::len).unwrap_or(0)
+            + self.content.images.len() * IMAGE_CHARS
             + self.tool_calls.iter().map(|c| c.function.arguments.len() + c.function.name.len()).sum::<usize>()
             + 8
     }
@@ -235,7 +444,7 @@ impl WireMessage {
 
 /// Turns whose attempts add no model history: failed turns and turns a
 /// later `turn/start` retried.
-fn excluded_turns(events: &[Event]) -> BTreeSet<String> {
+fn excluded_turns(events: &[&Event]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for e in events {
         match &e.kind {
@@ -251,22 +460,21 @@ fn excluded_turns(events: &[Event]) -> BTreeSet<String> {
     out
 }
 
-fn edit_path(events: &[Event], seq: u64) -> Option<String> {
-    events.iter().find_map(|e| match &e.kind {
-        EventKind::ToolResult { edit: Some(edit), .. } if e.seq == seq => Some(edit.path.clone()),
-        _ => None,
-    })
+fn edit_path(events: &[&Event], seq: u64) -> Option<String> {
+    events.iter().find(|e| e.seq == seq).and_then(|e| edit_of(e)).map(|e| e.path.clone())
 }
 
-fn edit_turn(events: &[Event], seq: u64) -> Option<&str> {
-    events.iter().find_map(|e| match &e.kind {
-        EventKind::ToolResult { turn, edit: Some(_), .. } if e.seq == seq => Some(turn.as_str()),
-        _ => None,
-    })
+fn edit_turn<'a>(events: &[&'a Event], seq: u64) -> Option<&'a str> {
+    events.iter().find(|e| e.seq == seq).filter(|e| edit_of(e).is_some()).and_then(|e| e.kind.turn())
 }
 
 /// Project the model history from the log (DeepSeek `deriveMessages()`).
+/// Events a `context/compact` covers are left out: the summary stands in for
+/// them (`active_summary`, added to the system prompt by `context::assemble`).
 pub fn derive_messages(events: &[Event]) -> Vec<WireMessage> {
+    let covered = active_summary(events).map(|(_, upto)| upto).unwrap_or(0);
+    let all = visible(events);
+    let events = &all[..];
     let excluded = excluded_turns(events);
     let answered: BTreeSet<&str> = events
         .iter()
@@ -278,9 +486,22 @@ pub fn derive_messages(events: &[Event]) -> Vec<WireMessage> {
     let mut included_calls: BTreeSet<String> = BTreeSet::new();
     let mut last_partial: BTreeMap<String, bool> = BTreeMap::new();
     let mut out = Vec::new();
-    for e in events {
+    for e in events.iter().filter(|e| e.seq > covered) {
         match &e.kind {
-            EventKind::UserMessage { text, .. } => out.push(WireMessage::text("user", text.clone())),
+            EventKind::UserMessage { text, images, .. } => {
+                let mut m = WireMessage::text("user", text.clone());
+                m.content.images = images.clone();
+                out.push(m);
+            }
+            EventKind::Steer { turn, text, .. } if !excluded.contains(turn) => out.push(WireMessage::text("user", text.clone())),
+            EventKind::WorkspaceEdit { edit } => {
+                let what = match (&edit.before, &edit.after) {
+                    (None, _) => "added",
+                    (_, None) => "removed",
+                    _ => "edited",
+                };
+                out.push(WireMessage::text("user", format!("(Harness note: I {what} {} in the workspace myself.)", edit.path)));
+            }
             EventKind::AssistantMessage { turn, text, tool_calls, partial, .. } => {
                 if excluded.contains(turn) {
                     continue;
@@ -305,7 +526,7 @@ pub fn derive_messages(events: &[Event]) -> Vec<WireMessage> {
                 }
                 out.push(WireMessage {
                     role: "assistant".into(),
-                    content: if text.is_empty() { None } else { Some(text.clone()) },
+                    content: Content { text: (!text.is_empty()).then(|| text.clone()), images: Vec::new() },
                     tool_calls: calls,
                     tool_call_id: None,
                 });
@@ -316,10 +537,8 @@ pub fn derive_messages(events: &[Event]) -> Vec<WireMessage> {
                 }
                 let content = if *ok { output.clone() } else { format!("error: {output}") };
                 out.push(WireMessage {
-                    role: "tool".into(),
-                    content: Some(content),
-                    tool_calls: Vec::new(),
                     tool_call_id: Some(call_id.clone()),
+                    ..WireMessage::text("tool", content)
                 });
             }
             EventKind::TurnResume { turn } => {
@@ -380,7 +599,14 @@ pub struct ToolView {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StepItem {
     Text { seq: u64, text: String },
+    /// Thinking text, folded away in the thread.
+    Reasoning { seq: u64, text: String },
     Tool(ToolView),
+    /// A message the user sent while the turn ran.
+    Steer { seq: u64, text: String },
+    /// The turn moved to another model.
+    Fallback { seq: u64, from: String, to: String, reason: String },
+    Sources { seq: u64, links: Vec<Link> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -393,6 +619,10 @@ pub struct TurnView {
     pub steps: u32,
     pub status: TurnStatus,
     pub retry_of: Option<String>,
+    pub plan: bool,
+    pub usage: Usage,
+    pub started_at: f64,
+    pub ended_at: Option<f64>,
 }
 
 impl TurnView {
@@ -403,22 +633,46 @@ impl TurnView {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TranscriptItem {
-    User { seq: u64, id: String, text: String },
+    User { seq: u64, id: String, text: String, images: Vec<Arc<str>> },
     Turn(TurnView),
     Note { seq: u64, text: String },
+    /// The user changed a file by hand.
+    Edit { seq: u64, edit: FileEdit, undone: bool },
+    /// Older turns were summed up here.
+    Summary { seq: u64, text: String, upto_seq: u64 },
+    /// Messages set aside by an edit; `to_seq`..`seq` can be opened as a
+    /// chat of their own.
+    SetAside { seq: u64, to_seq: u64, count: usize },
 }
 
 impl TranscriptItem {
-    pub fn key(&self) -> String {
+    /// The seq of the event the item starts at: unique and increasing.
+    pub fn seq(&self) -> u64 {
         match self {
-            TranscriptItem::User { seq, .. } => format!("u{seq}"),
-            TranscriptItem::Turn(t) => format!("t{}", t.start_seq),
-            TranscriptItem::Note { seq, .. } => format!("n{seq}"),
+            TranscriptItem::Turn(t) => t.start_seq,
+            TranscriptItem::User { seq, .. }
+            | TranscriptItem::Note { seq, .. }
+            | TranscriptItem::Edit { seq, .. }
+            | TranscriptItem::Summary { seq, .. }
+            | TranscriptItem::SetAside { seq, .. } => *seq,
         }
     }
 }
 
 pub fn derive_transcript(events: &[Event]) -> Vec<TranscriptItem> {
+    let set_aside: BTreeMap<u64, (u64, usize)> = events
+        .iter()
+        .filter_map(|e| match e.kind {
+            EventKind::Rewind { to_seq } => {
+                let count = events.iter().filter(|x| (to_seq..e.seq).contains(&x.seq) && matches!(x.kind, EventKind::UserMessage { .. })).count();
+                Some((e.seq, (to_seq, count)))
+            }
+            _ => None,
+        })
+        .collect();
+    let undone = undone_set(events);
+    let all = visible(events);
+    let events = &all[..];
     let retried: BTreeSet<String> = events
         .iter()
         .filter_map(|e| match &e.kind {
@@ -426,7 +680,6 @@ pub fn derive_transcript(events: &[Event]) -> Vec<TranscriptItem> {
             _ => None,
         })
         .collect();
-    let undone = undone_set(events);
     let mut items: Vec<TranscriptItem> = Vec::new();
     let mut turn_index: BTreeMap<String, usize> = BTreeMap::new();
 
@@ -444,12 +697,22 @@ pub fn derive_transcript(events: &[Event]) -> Vec<TranscriptItem> {
         })
     }
 
+    // A rewind is hidden by `visible`, so its marker goes in front of the
+    // first event that came after it.
+    let mut markers = set_aside.iter().peekable();
     for e in events {
-        match &e.kind {
-            EventKind::UserMessage { id, text } => {
-                items.push(TranscriptItem::User { seq: e.seq, id: id.clone(), text: text.clone() })
+        while let Some((seq, (to_seq, count))) = markers.next_if(|(seq, _)| **seq < e.seq) {
+            // A later rewind may have swallowed this one.
+            let swallowed = set_aside.iter().any(|(s, (t, _))| s > seq && t <= seq);
+            if !swallowed && *count > 0 {
+                items.push(TranscriptItem::SetAside { seq: *seq, to_seq: *to_seq, count: *count });
             }
-            EventKind::TurnStart { turn, model, mode, retry_of } => {
+        }
+        match &e.kind {
+            EventKind::UserMessage { id, text, images } => {
+                items.push(TranscriptItem::User { seq: e.seq, id: id.clone(), text: text.clone(), images: images.clone() })
+            }
+            EventKind::TurnStart { turn, model, mode, retry_of, plan } => {
                 if retried.contains(turn) {
                     continue;
                 }
@@ -463,11 +726,19 @@ pub fn derive_transcript(events: &[Event]) -> Vec<TranscriptItem> {
                     steps: 0,
                     status: TurnStatus::Running,
                     retry_of: retry_of.clone(),
+                    plan: *plan,
+                    usage: Usage::default(),
+                    started_at: e.at,
+                    ended_at: None,
                 }));
             }
-            EventKind::AssistantMessage { turn, step, text, tool_calls, .. } => {
+            EventKind::AssistantMessage { turn, step, text, tool_calls, reasoning, .. } => {
                 let Some(t) = turn_mut(&mut items, &turn_index, turn) else { continue };
                 t.steps = t.steps.max(*step);
+                // A resumed step continues the text above it: no second fold.
+                if !reasoning.is_empty() && !matches!(t.items.last(), Some(StepItem::Text { .. })) {
+                    t.items.push(StepItem::Reasoning { seq: e.seq, text: reasoning.clone() });
+                }
                 if !text.is_empty() {
                     // A resumed continuation flows on from the paused text.
                     if let Some(StepItem::Text { text: prev, .. }) = t.items.last_mut() {
@@ -508,6 +779,7 @@ pub fn derive_transcript(events: &[Event]) -> Vec<TranscriptItem> {
             }
             EventKind::TurnEnd { turn, outcome } => {
                 if let Some(t) = turn_mut(&mut items, &turn_index, turn) {
+                    t.ended_at = Some(e.at);
                     t.status = match outcome {
                         Outcome::Done => TurnStatus::Done,
                         Outcome::Cancelled => TurnStatus::Cancelled,
@@ -521,6 +793,34 @@ pub fn derive_transcript(events: &[Event]) -> Vec<TranscriptItem> {
                 let path = edit_path(events, *edit_seq).unwrap_or_else(|| format!("#{edit_seq}"));
                 items.push(TranscriptItem::Note { seq: e.seq, text: format!("Undid edit to {path}") });
             }
+            EventKind::Usage { turn, usage, .. } => {
+                if let Some(t) = turn_mut(&mut items, &turn_index, turn) {
+                    t.usage.add(usage);
+                }
+            }
+            EventKind::Fallback { turn, from, to, reason } => {
+                if let Some(t) = turn_mut(&mut items, &turn_index, turn) {
+                    t.model = to.clone();
+                    t.items.push(StepItem::Fallback { seq: e.seq, from: from.clone(), to: to.clone(), reason: reason.clone() });
+                }
+            }
+            EventKind::Sources { turn, links, .. } => {
+                if let Some(t) = turn_mut(&mut items, &turn_index, turn) {
+                    t.items.push(StepItem::Sources { seq: e.seq, links: links.clone() });
+                }
+            }
+            EventKind::Steer { turn, text, .. } => {
+                if let Some(t) = turn_mut(&mut items, &turn_index, turn) {
+                    t.items.push(StepItem::Steer { seq: e.seq, text: text.clone() });
+                }
+            }
+            EventKind::WorkspaceEdit { edit } => {
+                items.push(TranscriptItem::Edit { seq: e.seq, edit: edit.clone(), undone: undone.contains(&e.seq) })
+            }
+            EventKind::Compact { upto_seq, summary, .. } => {
+                items.push(TranscriptItem::Summary { seq: e.seq, text: summary.clone(), upto_seq: *upto_seq })
+            }
+            EventKind::Rewind { .. } => {}
         }
     }
     items
@@ -538,6 +838,7 @@ pub struct OpenTurn {
 
 /// The turn that has started but not ended, if any (at most one).
 pub fn open_turn(events: &[Event]) -> Option<OpenTurn> {
+    let events = &visible(events)[..];
     let (start_index, turn, model, mode) = events.iter().enumerate().rev().find_map(|(i, e)| match &e.kind {
         EventKind::TurnStart { turn, model, mode, .. } => Some((i, turn.clone(), model.clone(), *mode)),
         _ => None,
@@ -556,6 +857,7 @@ pub fn open_turn(events: &[Event]) -> Option<OpenTurn> {
 
 /// The last turn, when it ended in a state Retry can replace.
 pub fn retryable_turn(events: &[Event]) -> Option<String> {
+    let events = &visible(events)[..];
     let last_turn = events.iter().rev().find_map(|e| match &e.kind {
         EventKind::TurnStart { turn, .. } => Some(turn.clone()),
         _ => None,
@@ -577,6 +879,7 @@ pub fn retryable_turn(events: &[Event]) -> Option<String> {
 /// The latest turn when it finished normally (Done / StepLimit) and nothing
 /// the user said came after it: the Claude-style "Regenerate" target.
 pub fn regenerable_turn(events: &[Event]) -> Option<String> {
+    let events = &visible(events)[..];
     let last_turn = events.iter().rev().find_map(|e| match &e.kind {
         EventKind::TurnStart { turn, .. } => Some(turn.clone()),
         _ => None,
@@ -599,7 +902,7 @@ pub fn regenerable_turn(events: &[Event]) -> Option<String> {
 /// the undo order that returns the workspace to its pre-turn state.
 pub fn turn_live_edits(events: &[Event], turn_id: &str) -> Vec<u64> {
     let undone = crate::workspace::undone_set(events);
-    let mut out: Vec<u64> = events
+    let mut out: Vec<u64> = visible(events)
         .iter()
         .filter_map(|e| match &e.kind {
             EventKind::ToolResult { turn, edit: Some(_), ok: true, .. } if turn == turn_id && !undone.contains(&e.seq) => Some(e.seq),
@@ -616,7 +919,7 @@ pub fn from_legacy(messages: &[Message], at: f64) -> Vec<Event> {
     let mut events = Vec::new();
     for (i, m) in messages.iter().enumerate() {
         if m.is_user() {
-            append(&mut events, EventKind::UserMessage { id: m.id.clone(), text: m.content.clone() }, at);
+            append(&mut events, EventKind::user(m.id.clone(), m.content.clone()), at);
         } else {
             let turn = format!("t-legacy-{i}");
             append(
@@ -626,13 +929,14 @@ pub fn from_legacy(messages: &[Message], at: f64) -> Vec<Event> {
                     model: m.model.clone().unwrap_or_else(|| crate::DEFAULT_MODEL.to_string()),
                     mode: ApprovalMode::Ask,
                     retry_of: None,
+                    plan: false,
                 },
                 at,
             );
             let partial = m.status != "Done";
             append(
                 &mut events,
-                EventKind::AssistantMessage { turn: turn.clone(), step: 1, text: m.content.clone(), tool_calls: Vec::new(), partial },
+                EventKind::AssistantMessage { turn: turn.clone(), step: 1, text: m.content.clone(), tool_calls: Vec::new(), partial, reasoning: String::new() },
                 at,
             );
             let reason = m.error.clone().unwrap_or_else(|| "turn did not finish".to_string());
@@ -660,7 +964,7 @@ mod tests {
     fn start(log: &mut Vec<Event>, turn: &str, retry_of: Option<&str>) {
         append(
             log,
-            EventKind::TurnStart { turn: turn.into(), model: "x-ai/grok-4.7".into(), mode: ApprovalMode::Ask, retry_of: retry_of.map(Into::into) },
+            EventKind::TurnStart { turn: turn.into(), model: "x-ai/grok-4.7".into(), mode: ApprovalMode::Ask, retry_of: retry_of.map(Into::into), plan: false },
             0.0,
         );
     }
@@ -668,15 +972,15 @@ mod tests {
     /// A 3-step turn: text + two tool cards + final text (DESIGN §8 bar 3).
     fn tool_turn() -> Vec<Event> {
         let mut log = Vec::new();
-        append(&mut log, EventKind::UserMessage { id: "u1".into(), text: "make app".into() }, 0.0);
+        append(&mut log, EventKind::UserMessage { images: vec![], id: "u1".into(), text: "make app".into() }, 0.0);
         start(&mut log, "t1", None);
-        append(&mut log, EventKind::AssistantMessage { turn: "t1".into(), step: 1, text: "Writing.".into(), tool_calls: vec![call("c1", "write_file", r#"{"path":"a.txt","content":"x"}"#)], partial: false }, 0.0);
+        append(&mut log, EventKind::AssistantMessage { turn: "t1".into(), step: 1, text: "Writing.".into(), tool_calls: vec![call("c1", "write_file", r#"{"path":"a.txt","content":"x"}"#)], partial: false, reasoning: String::new() }, 0.0);
         append(&mut log, EventKind::ToolDecision { turn: "t1".into(), call_id: "c1".into(), allow: true, by: DecisionBy::User }, 0.0);
         append(&mut log, EventKind::ToolResult { turn: "t1".into(), call_id: "c1".into(), name: "write_file".into(), ok: true, output: "created a.txt".into(), edit: Some(FileEdit { path: "a.txt".into(), before: None, after: Some("x".into()) }) }, 0.0);
-        append(&mut log, EventKind::AssistantMessage { turn: "t1".into(), step: 2, text: String::new(), tool_calls: vec![call("c2", "read_file", r#"{"path":"a.txt"}"#)], partial: false }, 0.0);
+        append(&mut log, EventKind::AssistantMessage { turn: "t1".into(), step: 2, text: String::new(), tool_calls: vec![call("c2", "read_file", r#"{"path":"a.txt"}"#)], partial: false, reasoning: String::new() }, 0.0);
         append(&mut log, EventKind::ToolDecision { turn: "t1".into(), call_id: "c2".into(), allow: true, by: DecisionBy::Policy }, 0.0);
         append(&mut log, EventKind::ToolResult { turn: "t1".into(), call_id: "c2".into(), name: "read_file".into(), ok: true, output: "1  x".into(), edit: None }, 0.0);
-        append(&mut log, EventKind::AssistantMessage { turn: "t1".into(), step: 3, text: "Done.".into(), tool_calls: vec![], partial: false }, 0.0);
+        append(&mut log, EventKind::AssistantMessage { turn: "t1".into(), step: 3, text: "Done.".into(), tool_calls: vec![], partial: false, reasoning: String::new() }, 0.0);
         append(&mut log, EventKind::TurnEnd { turn: "t1".into(), outcome: Outcome::Done }, 0.0);
         log
     }
@@ -701,7 +1005,7 @@ mod tests {
         assert_eq!(roles, vec!["user", "assistant", "tool", "assistant", "tool", "assistant"]);
         assert_eq!(msgs[1].tool_calls[0].id, "c1");
         assert_eq!(msgs[2].tool_call_id.as_deref(), Some("c1"));
-        assert_eq!(msgs[3].content, None, "tool-only step has null content");
+        assert_eq!(msgs[3].content.text, None, "tool-only step has null content");
         let json = serde_json::to_value(&msgs[3]).unwrap();
         assert!(json.get("content").unwrap().is_null());
         assert_eq!(json["tool_calls"][0]["type"], "function");
@@ -725,14 +1029,14 @@ mod tests {
     #[test]
     fn retry_appends_and_hides_the_failed_attempt() {
         let mut log = Vec::new();
-        append(&mut log, EventKind::UserMessage { id: "u1".into(), text: "hi".into() }, 0.0);
+        append(&mut log, EventKind::UserMessage { images: vec![], id: "u1".into(), text: "hi".into() }, 0.0);
         start(&mut log, "t1", None);
-        append(&mut log, EventKind::AssistantMessage { turn: "t1".into(), step: 1, text: "par".into(), tool_calls: vec![], partial: true }, 0.0);
+        append(&mut log, EventKind::AssistantMessage { turn: "t1".into(), step: 1, text: "par".into(), tool_calls: vec![], partial: true, reasoning: String::new() }, 0.0);
         append(&mut log, EventKind::TurnEnd { turn: "t1".into(), outcome: Outcome::Interrupted { reason: "drop".into() } }, 0.0);
         assert_eq!(retryable_turn(&log).as_deref(), Some("t1"));
         let before = log.len();
         start(&mut log, "t2", Some("t1"));
-        append(&mut log, EventKind::AssistantMessage { turn: "t2".into(), step: 1, text: "hello".into(), tool_calls: vec![], partial: false }, 0.0);
+        append(&mut log, EventKind::AssistantMessage { turn: "t2".into(), step: 1, text: "hello".into(), tool_calls: vec![], partial: false, reasoning: String::new() }, 0.0);
         append(&mut log, EventKind::TurnEnd { turn: "t2".into(), outcome: Outcome::Done }, 0.0);
         assert_eq!(log.len(), before + 3, "append-only: nothing removed");
         let msgs = derive_messages(&log);
@@ -747,12 +1051,12 @@ mod tests {
     #[test]
     fn failed_turns_add_no_history_and_cancelled_partial_is_kept() {
         let mut log = Vec::new();
-        append(&mut log, EventKind::UserMessage { id: "u1".into(), text: "a".into() }, 0.0);
+        append(&mut log, EventKind::UserMessage { images: vec![], id: "u1".into(), text: "a".into() }, 0.0);
         start(&mut log, "t1", None);
         append(&mut log, EventKind::TurnEnd { turn: "t1".into(), outcome: Outcome::Failed { reason: "401".into() } }, 0.0);
-        append(&mut log, EventKind::UserMessage { id: "u2".into(), text: "b".into() }, 0.0);
+        append(&mut log, EventKind::UserMessage { images: vec![], id: "u2".into(), text: "b".into() }, 0.0);
         start(&mut log, "t2", None);
-        append(&mut log, EventKind::AssistantMessage { turn: "t2".into(), step: 1, text: "half".into(), tool_calls: vec![call("cx", "write_file", "{}")], partial: true }, 0.0);
+        append(&mut log, EventKind::AssistantMessage { turn: "t2".into(), step: 1, text: "half".into(), tool_calls: vec![call("cx", "write_file", "{}")], partial: true, reasoning: String::new() }, 0.0);
         append(&mut log, EventKind::TurnEnd { turn: "t2".into(), outcome: Outcome::Cancelled }, 0.0);
         let msgs = derive_messages(&log);
         assert_eq!(msgs.len(), 3);
@@ -763,9 +1067,9 @@ mod tests {
     #[test]
     fn unanswered_tool_calls_are_dropped_from_history() {
         let mut log = Vec::new();
-        append(&mut log, EventKind::UserMessage { id: "u1".into(), text: "a".into() }, 0.0);
+        append(&mut log, EventKind::UserMessage { images: vec![], id: "u1".into(), text: "a".into() }, 0.0);
         start(&mut log, "t1", None);
-        append(&mut log, EventKind::AssistantMessage { turn: "t1".into(), step: 1, text: String::new(), tool_calls: vec![call("c1", "write_file", "{}")], partial: false }, 0.0);
+        append(&mut log, EventKind::AssistantMessage { turn: "t1".into(), step: 1, text: String::new(), tool_calls: vec![call("c1", "write_file", "{}")], partial: false, reasoning: String::new() }, 0.0);
         append(&mut log, EventKind::TurnEnd { turn: "t1".into(), outcome: Outcome::Cancelled }, 0.0);
         assert_eq!(derive_messages(&log).len(), 1);
     }
@@ -773,9 +1077,9 @@ mod tests {
     #[test]
     fn pause_resume_keeps_the_turn() {
         let mut log = Vec::new();
-        append(&mut log, EventKind::UserMessage { id: "u1".into(), text: "story".into() }, 0.0);
+        append(&mut log, EventKind::UserMessage { images: vec![], id: "u1".into(), text: "story".into() }, 0.0);
         start(&mut log, "t1", None);
-        append(&mut log, EventKind::AssistantMessage { turn: "t1".into(), step: 1, text: "Once upon".into(), tool_calls: vec![], partial: true }, 0.0);
+        append(&mut log, EventKind::AssistantMessage { turn: "t1".into(), step: 1, text: "Once upon".into(), tool_calls: vec![], partial: true, reasoning: String::new() }, 0.0);
         append(&mut log, EventKind::TurnPause { turn: "t1".into(), reason: "you paused".into() }, 0.0);
         let open = open_turn(&log).unwrap();
         assert!(open.paused);
@@ -787,7 +1091,7 @@ mod tests {
         assert_eq!(msgs.len(), 3);
         assert_eq!(msgs[1].content.as_deref(), Some("Once upon"));
         assert_eq!(msgs[2].content.as_deref(), Some(RESUME_NOTE));
-        append(&mut log, EventKind::AssistantMessage { turn: "t1".into(), step: 1, text: " a time.".into(), tool_calls: vec![], partial: false }, 0.0);
+        append(&mut log, EventKind::AssistantMessage { turn: "t1".into(), step: 1, text: " a time.".into(), tool_calls: vec![], partial: false, reasoning: String::new() }, 0.0);
         append(&mut log, EventKind::TurnEnd { turn: "t1".into(), outcome: Outcome::Done }, 0.0);
         let items = derive_transcript(&log);
         let TranscriptItem::Turn(t) = &items[1] else { panic!() };
@@ -821,7 +1125,7 @@ mod tests {
         let msgs = vec![Message::user("m1".into(), "hi".into()), a, Message::user("m3".into(), "more".into()), b];
         let log = from_legacy(&msgs, 1.0);
         let derived = derive_messages(&log);
-        assert_eq!(derived.iter().map(|m| m.content.clone().unwrap()).collect::<Vec<_>>(), vec!["hi", "hello", "more", "part"]);
+        assert_eq!(derived.iter().map(|m| m.content.text.clone().unwrap()).collect::<Vec<_>>(), vec!["hi", "hello", "more", "part"]);
         let items = derive_transcript(&log);
         let TranscriptItem::Turn(t) = &items[3] else { panic!() };
         assert!(matches!(t.status, TurnStatus::Interrupted { .. }));
@@ -850,7 +1154,66 @@ mod tests {
         // A later user message makes it no longer regenerable.
         append(&mut log, EventKind::TurnEnd { turn: "t2".into(), outcome: Outcome::Done }, 0.0);
         assert_eq!(regenerable_turn(&log).as_deref(), Some("t2"));
-        append(&mut log, EventKind::UserMessage { id: "u2".into(), text: "more".into() }, 0.0);
+        append(&mut log, EventKind::UserMessage { images: vec![], id: "u2".into(), text: "more".into() }, 0.0);
         assert_eq!(regenerable_turn(&log), None);
+    }
+
+    fn says(log: &mut Vec<Event>, id: &str) -> u64 {
+        append(log, EventKind::user(id.into(), format!("say {id}")), 0.0)
+    }
+
+    #[test]
+    fn rewind_sets_messages_edits_and_undos_aside() {
+        use crate::workspace::{can_undo, Workspace};
+        let mut log = Vec::new();
+        says(&mut log, "a");
+        let keep = append(&mut log, EventKind::WorkspaceEdit { edit: FileEdit { path: "f".into(), before: None, after: Some("1".into()) } }, 0.0);
+        let from = says(&mut log, "b");
+        append(&mut log, EventKind::WorkspaceEdit { edit: FileEdit { path: "g".into(), before: None, after: Some("2".into()) } }, 0.0);
+        append(&mut log, EventKind::EditUndo { edit_seq: keep }, 0.0);
+        assert!(Workspace::derive(&log).get("f").is_none());
+        append(&mut log, EventKind::Rewind { to_seq: from }, 0.0);
+        says(&mut log, "c");
+        let ws = Workspace::derive(&log);
+        assert!(ws.get("f").is_some() && ws.get("g").is_none(), "files are back where they were");
+        assert!(can_undo(&log, keep));
+        let texts: Vec<_> = derive_messages(&log).into_iter().filter_map(|m| m.content.text).filter(|t| t.starts_with("say")).collect();
+        assert_eq!(texts, vec!["say a", "say c"]);
+        let items = derive_transcript(&log);
+        assert!(items.iter().any(|i| matches!(i, TranscriptItem::SetAside { count: 1, to_seq, .. } if *to_seq == from)));
+        // Going further back swallows the first marker.
+        append(&mut log, EventKind::Rewind { to_seq: 1 }, 0.0);
+        says(&mut log, "d");
+        let asides = derive_transcript(&log).iter().filter(|i| matches!(i, TranscriptItem::SetAside { .. })).count();
+        assert_eq!(asides, 1);
+        let seqs: Vec<u64> = derive_transcript(&log).iter().map(|i| i.seq()).collect();
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]), "keys increase: {seqs:?}");
+    }
+
+    #[test]
+    fn steering_usage_and_fallback_show_on_the_turn() {
+        let mut log = Vec::new();
+        says(&mut log, "a");
+        start(&mut log, "t", None);
+        append(&mut log, EventKind::Usage { turn: "t".into(), step: 1, usage: Usage { prompt: 10, completion: 5, cost: 0.5, ms: 1000.0, ..Default::default() } }, 0.0);
+        append(&mut log, EventKind::Usage { turn: "t".into(), step: 2, usage: Usage { prompt: 20, completion: 5, cost: 0.25, ms: 1000.0, ..Default::default() } }, 0.0);
+        append(&mut log, EventKind::Fallback { turn: "t".into(), from: "m".into(), to: "n".into(), reason: "busy".into() }, 0.0);
+        append(&mut log, EventKind::Steer { turn: "t".into(), id: "s".into(), text: "say also this".into() }, 0.0);
+        let items = derive_transcript(&log);
+        let TranscriptItem::Turn(t) = &items[1] else { panic!() };
+        assert_eq!((t.usage.prompt, t.usage.cost, t.model.as_str()), (30, 0.75, "n"));
+        assert_eq!(derive_messages(&log).last().unwrap().content.text.as_deref(), Some("say also this"));
+        assert!(retryable_turn(&log).is_none() && open_turn(&log).is_some(), "steering does not end the turn");
+    }
+
+    #[test]
+    fn pictures_go_out_as_parts() {
+        let mut log = Vec::new();
+        append(&mut log, EventKind::UserMessage { id: "u".into(), text: "what is this".into(), images: vec!["data:image/png;base64,AA".into()] }, 0.0);
+        let v = serde_json::to_value(derive_messages(&log)).unwrap();
+        assert_eq!(v[0]["content"][0]["text"], "what is this");
+        assert_eq!(v[0]["content"][1]["image_url"]["url"], "data:image/png;base64,AA");
+        says(&mut log, "plain");
+        assert_eq!(serde_json::to_value(derive_messages(&log)).unwrap()[1]["content"], "say plain");
     }
 }

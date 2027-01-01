@@ -11,8 +11,21 @@ pub fn page_hiding() -> bool {
     PAGE_HIDING.load(Ordering::Relaxed)
 }
 
-pub fn setup_pagehide_tracking() {
-    let on_hide = Closure::wrap(Box::new(move || PAGE_HIDING.store(true, Ordering::Relaxed)) as Box<dyn FnMut()>);
+/// `flush` runs whenever the page goes away or to the background: the last
+/// moment a save is sure to run on a phone.
+pub fn setup_pagehide_tracking(flush: impl Fn() + Clone + 'static) {
+    let now = flush.clone();
+    let on_hide = Closure::wrap(Box::new(move || {
+        PAGE_HIDING.store(true, Ordering::Relaxed);
+        now();
+    }) as Box<dyn FnMut()>);
+    let on_visibility = Closure::wrap(Box::new(move || {
+        if document().hidden() {
+            flush();
+        }
+    }) as Box<dyn FnMut()>);
+    let _ = document().add_event_listener_with_callback("visibilitychange", on_visibility.as_ref().unchecked_ref());
+    on_visibility.forget();
     let on_show = Closure::wrap(Box::new(move || PAGE_HIDING.store(false, Ordering::Relaxed)) as Box<dyn FnMut()>);
     let w = window();
     let _ = w.add_event_listener_with_callback("pagehide", on_hide.as_ref().unchecked_ref());
@@ -82,6 +95,32 @@ pub fn thread_distance_from_bottom() -> i32 {
         .unwrap_or(0)
 }
 
+/// How far the top of the view is from the thread's end.
+pub fn thread_from_bottom() -> i32 {
+    document().get_element_by_id("thread").map(|el| el.scroll_height() - el.scroll_top()).unwrap_or(0)
+}
+
+/// After content was added above, put the view back where it was.
+pub fn keep_thread_at(from_bottom: i32) {
+    crate::kit::next_frame(move || {
+        if let Some(el) = document().get_element_by_id("thread") {
+            el.set_scroll_top(el.scroll_height() - from_bottom);
+        }
+    });
+}
+
+/// Bring one message into view and mark it for a moment.
+pub fn show_message(seq: u64) {
+    wasm_bindgen_futures::spawn_local(async move {
+        crate::kit::sleep(60).await;
+        let Some(el) = document().query_selector(&format!("#thread [data-seq='{seq}']")).ok().flatten() else { return };
+        el.scroll_into_view();
+        let _ = el.class_list().add_1("is-found");
+        crate::kit::sleep(1800).await;
+        let _ = el.class_list().remove_1("is-found");
+    });
+}
+
 /// Scroll on the next tick, after DOM updates land — only while the reader
 /// is pinned to the bottom, so streaming never yanks someone reading back.
 pub fn schedule_scroll_to_bottom(ctx: &crate::state::AppCtx) {
@@ -89,9 +128,75 @@ pub fn schedule_scroll_to_bottom(ctx: &crate::state::AppCtx) {
     if !ctx.pinned.get_untracked() {
         return;
     }
-    let callback = Closure::once_into_js(move || scroll_thread_to_bottom());
-    let callback: js_sys::Function = callback.dyn_into().expect("closure as function");
-    let _ = window().set_timeout_with_callback(&callback);
+    // One scroll per tick is enough however many things asked for it.
+    thread_local!(static WAITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    if WAITING.replace(true) {
+        return;
+    }
+    let pinned = ctx.pinned;
+    let callback = Closure::once_into_js(move || {
+        WAITING.set(false);
+        if pinned.get_untracked() {
+            scroll_thread_to_bottom();
+        }
+    });
+    let _ = window().set_timeout_with_callback(callback.unchecked_ref());
+}
+
+/// Run on any key press anywhere in the app.
+pub fn on_keydown(run: impl Fn(web_sys::KeyboardEvent) + 'static) {
+    let cb = Closure::wrap(Box::new(run) as Box<dyn Fn(web_sys::KeyboardEvent)>);
+    let _ = window().add_event_listener_with_callback("keydown", cb.as_ref().unchecked_ref());
+    cb.forget();
+}
+
+/// Put the cursor in the message box.
+pub fn focus_composer() {
+    if let Some(el) = document().query_selector(".composer-input").ok().flatten() {
+        let _ = el.unchecked_into::<web_sys::HtmlElement>().focus();
+    }
+}
+
+/// Keep the highlighted row of a list in view.
+pub fn show_active(selector: &'static str) {
+    crate::kit::next_frame(move || {
+        if let Some(el) = document().query_selector(selector).ok().flatten() {
+            el.scroll_into_view_with_bool(false);
+        }
+    });
+}
+
+/// Bring a section of an open sheet to the top, once it is in the page.
+pub fn scroll_to_id(id: &str) {
+    let id = id.to_string();
+    crate::kit::next_frame(move || {
+        if let Some(el) = document().get_element_by_id(&id) {
+            el.scroll_into_view();
+        }
+    });
+}
+
+/// Let the same file be picked again.
+pub fn clear_input(event: &web_sys::Event) {
+    if let Some(input) = event.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) {
+        input.set_value("");
+    }
+}
+
+/// True while the user is typing in a field.
+pub fn in_text_field() -> bool {
+    document().active_element().is_some_and(|e| matches!(e.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT"))
+}
+
+/// Set an attribute on `<html>` and the browser's own bar color.
+pub fn set_theme(name: &str, text_percent: u16, bar: &str) {
+    if let Some(root) = document().document_element() {
+        let _ = root.set_attribute("data-theme", name);
+        let _ = root.unchecked_ref::<web_sys::HtmlElement>().style().set_property("--text-scale", &format!("{}", f64::from(text_percent) / 100.0));
+    }
+    if let Some(meta) = document().query_selector("meta[name=theme-color]").ok().flatten() {
+        let _ = meta.set_attribute("content", bar);
+    }
 }
 
 /// Copy text to the clipboard, then toast. Uses the async Clipboard API

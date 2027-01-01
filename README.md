@@ -13,11 +13,13 @@ api/models.rs       GET  /api/models — model list relay
 api/health.rs       GET  /api/health — liveness, no secrets
 crates/proxy        shared proxy handlers + loopback dev server
 crates/client       Leptos CSR app (its own workspace; wasm only)
-crates/core         pure logic: model policy, SSE parsing, types
+crates/core         pure logic: event log, agent loop, tools, context, Markdown, search
 scripts/pack-single-html.mjs  → dist/harness.html (ship artifact)
 scripts/check-ship.sh         size + node --check + CSS gates + secret grep
 scripts/secret-grep.sh        must be clean (0 hits) before anything ships
-tests/              proxy integration tests + pack checks
+scripts/kit.js                small browser helpers (code sandbox, focus, pictures)
+tests/              proxy, pack, contrast, DOM (jsdom) and Chrome checks
+docs/FEATURES.md    every feature, setting, shortcut and saved-data format
 dist/harness.html   the packed single-file client (built, never hand-edited)
 ```
 
@@ -60,7 +62,7 @@ cargo run -p harness-proxy --bin dev-server
 ## Pack (the ship path)
 
 ```sh
-node scripts/pack-single-html.mjs            # → dist/harness.html (~0.3 MB)
+node scripts/pack-single-html.mjs            # → dist/harness.html (~0.9 MB)
 node scripts/pack-single-html.mjs --raw      # no DecompressionStream needed
 ```
 
@@ -72,8 +74,20 @@ a static host, `file://`, and Textastic preview. Gate: ≤ 2.5 MB.
 ## Test / verify
 
 ```sh
-scripts/check-ship.sh   # cargo test --workspace + pack checks + secret grep
+scripts/check-ship.sh                 # cargo tests, pack checks, secret grep, Chrome when present
+
+npm install --prefix tests            # once: jsdom, fake-indexeddb, playwright-core
+node tests/dom/baseline.mjs           # nothing from the Nov 13 build is missing
+node tests/dom/features.mjs           # what Stage 4 added
+node tests/dom/compat.mjs             # saved chats: old builds ⇄ this one
+node tests/dom/perf.mjs a.html b.html # size, start and streaming, side by side
+node tests/e2e/run.mjs                # real Chrome, 390x844 screenshots
+node tests/e2e/stage4.mjs             # real Chrome: sandbox, desktop, light and dark
+node tests/e2e/speed.mjs a.html b.html # real Chrome: start and streaming, side by side
 ```
+
+The DOM checks boot the real packed WebAssembly in jsdom and need no browser.
+All of it runs on every pull request (`.github/workflows/check.yml`).
 
 Covers (DESIGN.md §10/§13): exact-origin host scope, 401 bearer gate (and
 fail-closed when unset), redaction of key-shaped values, 413 body cap,
@@ -108,8 +122,11 @@ yourself is kept verbatim. A failed/stale list never overwrites the lock.
   subdomains, no http, no ports).
 - Request bodies over 1 MiB → 413 before any upstream call; bodies containing
   OpenRouter key shapes → 400.
-- Upstream errors map to short public strings; keys/tokens are redacted from
+- Upstream errors map to short public strings plus the status number and the
+  wait the upstream asked for; keys/tokens are redacted from
   logs and never echoed.
+- Code the model runs (`run_js`, `check_page`) gets an iframe with an opaque
+  origin and a policy without network; it cannot reach the app or the token.
 - Model output renders as escaped text only; artifact HTML runs in a
   sandboxed iframe (`sandbox="allow-scripts"`, no `allow-same-origin`).
 - CORS is `*` with `Authorization`/`Content-Type` allowed (bearer-token auth,
@@ -117,10 +134,16 @@ yourself is kept verbatim. A failed/stale list never overwrites the lock.
 
 ## Scope
 
-Stage 3 (Nov 2026): agent harness. Event log, tool loop with approval modes and per-tool rules, phone-local workspace with diffs and undo, pause/resume and reload recovery, context and event-log sheets. Tests: `cargo test --workspace`, `node tests/e2e/run.mjs` (mock proxy, 390x844 shots), `node tests/e2e/storage-compat.mjs` (real Stage 2 ⇄ Stage 3 storage), `node tests/e2e/live.mjs` (opt-in live turn through the dev-server). See /workspace/wo/harness-wasm/STAGE3-RETURN.md.
+[docs/FEATURES.md](docs/FEATURES.md) lists everything, with the checks that
+guard it.
 
-
-This is the Stage 2 first pass: shell, sessions, streaming thread with
-Cancel/Retry, Connect card, locked model + migration, safe rendering, basic
-artifact sheet, and the full proxy. Tool loops, richer artifacts, and the
-Claude.ai-bar polish come next (Stage 3, King).
+- **Stage 2:** shell, sessions, streaming thread with Cancel/Retry, Connect
+  card, locked model and migration, safe rendering, artifact sheet, the proxy.
+- **Stage 3 (Nov 2026):** agent harness. Event log, tool loop with approval
+  modes and per-tool rules, phone-local workspace with diffs and undo,
+  pause/resume and reload recovery, context and event-log sheets, IndexedDB,
+  export/import.
+- **Stage 4 (Jan 2027):** long and unattended runs (summaries, retries,
+  fallback models, reconnect, message queue), plan mode, questions, sandboxed
+  code and page checks, editing and branching, search, commands, a workspace
+  manager with review, pictures, light look and a desktop layout.

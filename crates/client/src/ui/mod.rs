@@ -1,10 +1,14 @@
+pub mod actions;
 pub mod app;
 pub mod artifact;
 pub mod composer;
 pub mod context_sheet;
 pub mod drawer;
+pub mod files_sheet;
 pub mod log_sheet;
 pub mod md;
+pub mod palette;
+pub mod parts;
 pub mod settings_sheet;
 pub mod thread;
 pub mod timeline;

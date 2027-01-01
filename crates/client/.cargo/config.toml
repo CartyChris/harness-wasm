@@ -1,0 +1,4 @@
+# Leptos builds the same views from fewer generic copies with this flag: the
+# packed file is about a quarter smaller and the app behaves the same.
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", "erase_components"]

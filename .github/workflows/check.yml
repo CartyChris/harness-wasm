@@ -1,0 +1,75 @@
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: proxy, core and client build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add wasm32-unknown-unknown
+      - run: cargo test --workspace
+      - run: cargo build --release --lib --target wasm32-unknown-unknown
+        working-directory: crates/client
+
+  page:
+    name: packed page, no browser
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # compat.mjs reads earlier builds out of the history
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --prefix tests --no-audit --no-fund
+      - run: scripts/secret-grep.sh
+      - run: node --test tests/pack.test.mjs tests/contrast.test.mjs
+      - run: node tests/dom/baseline.mjs
+      - run: node tests/dom/features.mjs
+      - run: node tests/dom/compat.mjs
+
+  chrome:
+    name: packed page in Chrome
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PW_CORE: ${{ github.workspace }}/tests/node_modules/playwright-core
+      SHOTS: ${{ github.workspace }}/target/shots
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --prefix tests --no-audit --no-fund
+      - run: node tests/e2e/run.mjs
+      - run: node tests/e2e/stage4.mjs
+        if: always()
+      - run: node tests/e2e/storage-compat.mjs
+        if: always()
+      - name: speed against main
+        if: github.event_name == 'pull_request'
+        run: |
+          git show origin/main:dist/harness.html > target/main.html
+          node tests/e2e/speed.mjs target/main.html dist/harness.html
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: target/shots
+          retention-days: 7

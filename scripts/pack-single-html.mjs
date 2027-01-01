@@ -44,6 +44,11 @@ function resolveBinary(name) {
   return name;
 }
 
+// Drop comments, indentation and empty lines: this text ships uncompressed.
+function slim(text, comments) {
+  return text.replace(comments, '').replace(/^[ \t]+/gm, '').replace(/\n{2,}/g, '\n').trim();
+}
+
 function run(command, argv, cwd) {
   const bin = resolveBinary(command);
   console.log('$ ' + bin + ' ' + argv.join(' '));
@@ -82,6 +87,9 @@ if (glue.includes('</script')) {
   process.exit(1);
 }
 
+// The glue's doc comments are for people reading it, not for the browser.
+const slimGlue = slim(glue, /^\s*\/\*\*[\s\S]*?\*\/\s*$/gm);
+
 // 4. Embed the WASM.
 const payload = RAW ? wasm : gzipSync(wasm, { level: 9 });
 const base64 = payload.toString('base64');
@@ -95,7 +103,15 @@ const loader = readFileSync(join(SCRIPTS, 'loader.js'), 'utf8')
   .replace('__WASM_ENC__', encoding)
   .replace('__WASM_B64__', base64)
   .replace('__WASM_LEN__', String(wasm.length));
-const css = readFileSync(join(CLIENT, 'style.css'), 'utf8');
+const css = slim(readFileSync(join(CLIENT, 'style.css'), 'utf8'), /\/\*[\s\S]*?\*\//g);
+// Browser helpers the client calls (crates/client/src/kit.rs). Only whole
+// comment lines go: a `//` later in a line may be part of a string.
+const kit = slim(readFileSync(join(SCRIPTS, 'kit.js'), 'utf8'), /^\s*\/\/.*$/gm);
+// `<!--` and `<script` would also keep the browser from seeing the end tag.
+if (/<\/?script|<!--/.test(kit)) {
+  console.error('kit.js contains a script tag or <!-- — cannot inline');
+  process.exit(1);
+}
 
 const html = [
   '<!DOCTYPE html>',
@@ -127,7 +143,10 @@ const html = [
   '<div id="init-error" role="alert"></div>',
   '<div id="app"></div>',
   '<script>',
-  glue,
+  kit,
+  '</script>',
+  '<script>',
+  slimGlue,
   '</script>',
   '<script>',
   loader,

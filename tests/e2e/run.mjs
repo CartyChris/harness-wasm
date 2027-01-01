@@ -37,6 +37,7 @@ if (process.argv.includes('--probe')) process.exit(existsSync(CHROME) ? 0 : 1);
 let failures = 0;
 function check(name, ok, detail) {
   console.log((ok ? 'PASS ' : 'FAIL ') + name + (detail ? ' — ' + detail : ''));
+  if (!ok && process.env.GITHUB_ACTIONS) console.log('::error title=e2e::' + name + ' — ' + String(detail || '').replace(/\n/g, ' ').slice(0, 800));
   if (!ok) failures++;
 }
 
@@ -88,12 +89,18 @@ async function shot(name) {
       app: appEl ? appEl.scrollWidth : 0,
       thread: thread ? thread.scrollWidth : 0,
       sheet: sheetBody ? sheetBody.scrollWidth - sheetBody.clientWidth : 0,
+      wide: Array.from(document.querySelectorAll('.app *')).filter(function (e) {
+        const r = e.getBoundingClientRect();
+        if (r.right <= vw + 0.5 || r.width === 0) return false;
+        for (let p = e.parentElement; p && !p.classList.contains('app'); p = p.parentElement) if (getComputedStyle(p).overflowX !== 'visible') return false;
+        return true;
+      }).slice(0, 4).map(function (e) { const r = e.getBoundingClientRect(); return e.tagName + '.' + e.className + ' ' + Math.round(r.left) + '-' + Math.round(r.right); }),
       small: small,
       smallInputs: smallInputs,
     };
   });
   const overflow = layout.doc > layout.vw || layout.app > layout.vw || layout.thread > layout.vw || layout.sheet > 1;
-  check('layout[' + name + '] no horizontal overflow at 390', !overflow, JSON.stringify({ doc: layout.doc, app: layout.app, thread: layout.thread, sheet: layout.sheet }));
+  check('layout[' + name + '] no horizontal overflow at 390', !overflow, JSON.stringify({ doc: layout.doc, app: layout.app, thread: layout.thread, sheet: layout.sheet, wide: layout.wide }));
   check('layout[' + name + '] tap targets >= 44px', layout.small.length === 0, layout.small.join(', '));
   check('layout[' + name + '] inputs >= 16px', layout.smallInputs.length === 0, layout.smallInputs.join(', '));
   await page.screenshot({ path: join(SHOTS, name + '.png') });
@@ -126,7 +133,7 @@ await page.waitForTimeout(450);
 await shot('02-streaming-mid-turn');
 await page.waitForSelector('.approve', { timeout: 15000 });
 const first = requests[0].body;
-check('codex: request carries the tools array', Array.isArray(first.tools) && first.tools.length === 6, first.tools ? first.tools.map(function (t) { return t.function.name; }).join(',') : 'none');
+check('codex: request carries the tools array', Array.isArray(first.tools) && ['list_files', 'read_file', 'search_files', 'write_file', 'edit_file', 'delete_file'].every(function (n) { return first.tools.some(function (t) { return t.function.name === n; }); }), first.tools ? first.tools.map(function (t) { return t.function.name; }).join(',') : 'none');
 check('codex: model locked to x-ai/grok-4.7 in the request', first.model === 'x-ai/grok-4.7');
 check('aider: system message carries the workspace map', first.messages[0].role === 'system' && /Workspace/.test(first.messages[0].content));
 check('secrets: no key-shaped value in the request', JSON.stringify(first).indexOf('sk-or-') < 0);

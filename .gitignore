@@ -6,3 +6,4 @@ node_modules/
 dist/*.wasm
 dist/*.js
 *.local
+node_modules
