@@ -163,6 +163,7 @@ export function reporter(label) {
       total++;
       if (!ok) failures++;
       console.log((ok ? 'PASS ' : 'FAIL ') + name + (!ok && detail !== undefined ? ' -- ' + detail : ''));
+      if (!ok && process.env.GITHUB_ACTIONS) console.log(`::error title=${label}::${name} -- ${String(detail || '').replace(/\n/g, ' ').slice(0, 800)}`);
     },
     done() {
       console.log(`${label}: ${total - failures}/${total} ${failures ? 'FAILED' : 'PASS'}`);

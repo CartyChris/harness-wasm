@@ -166,7 +166,6 @@ fn user_view(ctx: AppCtx, seq: u64, text: String, images: Vec<Arc<str>>) -> AnyV
             {pictures}
             {(!text.is_empty()).then(|| view! { <div class="bubble"><p class="msg-text">{text}</p></div> })}
             <button class="msg-more" aria-label="Message options" aria-expanded=move || open.get().to_string() on:click=move |_| open.update(|o| *o = !*o)>
-                <span aria-hidden="true">"···"</span>
             </button>
             {move || open.get().then(|| {
                 let copy = copy.clone();

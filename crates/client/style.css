@@ -915,10 +915,9 @@ kbd { white-space: nowrap; font-family: inherit; font-size: 12px; color: var(--t
 .is-found { border-radius: 16px; animation: found 1.8s ease-out; }
 .msg-user { position: relative; }
 .msg-user.is-editing .bubble { box-shadow: 0 0 0 2px var(--accent); }
-.msg-more { align-self: flex-end; min-height: 28px; height: 28px; margin: 2px 0 -12px; padding: 0 8px; color: var(--text-faint); letter-spacing: 1px; font-size: 14px; position: relative; }
-/* [GATE] looks small, taps at 44px */
-.msg-more::after { content: ""; position: absolute; inset: -8px 0; }
-.msg-user .turn-actions { margin: 8px -10px -8px 0; }
+.msg-more { align-self: flex-end; margin: -6px -4px -18px; padding: 0 8px; color: var(--text-faint); letter-spacing: 1px; font-size: 14px; }
+.msg-more::before { content: "\00b7\00b7\00b7"; font-weight: 800; }
+.msg-user .turn-actions { margin: 4px -10px -12px 0; }
 .pictures { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; margin-bottom: 6px; }
 .pictures img { max-width: min(220px, 44vw); max-height: 220px; border-radius: 14px; border: 1px solid var(--line); display: block; }
 .steer { display: flex; justify-content: flex-end; }

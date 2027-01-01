@@ -37,6 +37,7 @@ if (process.argv.includes('--probe')) process.exit(existsSync(CHROME) ? 0 : 1);
 let failures = 0;
 function check(name, ok, detail) {
   console.log((ok ? 'PASS ' : 'FAIL ') + name + (detail ? ' — ' + detail : ''));
+  if (!ok && process.env.GITHUB_ACTIONS) console.log('::error title=e2e::' + name + ' — ' + String(detail || '').replace(/\n/g, ' ').slice(0, 800));
   if (!ok) failures++;
 }
 
@@ -126,7 +127,7 @@ await page.waitForTimeout(450);
 await shot('02-streaming-mid-turn');
 await page.waitForSelector('.approve', { timeout: 15000 });
 const first = requests[0].body;
-check('codex: request carries the tools array', Array.isArray(first.tools) && first.tools.length === 6, first.tools ? first.tools.map(function (t) { return t.function.name; }).join(',') : 'none');
+check('codex: request carries the tools array', Array.isArray(first.tools) && ['list_files', 'read_file', 'search_files', 'write_file', 'edit_file', 'delete_file'].every(function (n) { return first.tools.some(function (t) { return t.function.name === n; }); }), first.tools ? first.tools.map(function (t) { return t.function.name; }).join(',') : 'none');
 check('codex: model locked to x-ai/grok-4.7 in the request', first.model === 'x-ai/grok-4.7');
 check('aider: system message carries the workspace map', first.messages[0].role === 'system' && /Workspace/.test(first.messages[0].content));
 check('secrets: no key-shaped value in the request', JSON.stringify(first).indexOf('sk-or-') < 0);
