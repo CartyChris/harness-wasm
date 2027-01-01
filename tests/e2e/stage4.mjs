@@ -86,7 +86,9 @@ await step('sandbox', async () => {
   await page.waitForSelector('.check.is-err');
   check('preview: Check lists the errors and offers a fix', /undefinedThing/.test(await page.textContent('.check')) && (await page.locator('.check button').count()) === 1);
   await page.screenshot({ path: join(SHOTS, '40-check-phone.png') });
-  check('sandbox: no page errors', page.errors.length === 0, page.errors.join(' | '));
+  // The broken page the agent checks reports its own error from its frame.
+  const own = page.errors.filter((e) => !/undefinedThing/.test(e));
+  check('sandbox: no page errors', own.length === 0, own.join(' | '));
   await ctx.close();
 });
 
@@ -132,6 +134,31 @@ for (const scheme of ['light', 'dark']) {
     await ctx.close();
   });
 }
+
+// -------------------------------------- the button row on narrow phones
+await step('narrow', async () => {
+  const { ctx, page } = await open({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  mock.script = (b) => (results(b).length ? { delay: 60, frames: words('word '.repeat(150)).map((w) => chunk({ content: w })) } : call('write_file', { path: 'a.txt', content: 'x' }));
+  for (const mode of ['Auto', 'Ask', 'Read-only']) {
+    await page.click('.mode-chip');
+    await page.click(`.menu-item >> text="${mode}"`);
+    for (const width of [320, 360, 375, 390]) {
+      await page.setViewportSize({ width, height: 700 });
+      check(`narrow: ${mode} at ${width}`, (await page.overflow()) === '', await page.overflow());
+    }
+  }
+  await page.click('.mode-chip');
+  await page.click('.menu-item >> text="Auto"');
+  await page.send('go');
+  await page.waitForSelector('.live.has-text');
+  await page.fill('.composer-input', 'and then');
+  await page.waitForSelector('.queue-btn');
+  for (const width of [320, 360, 375, 390]) {
+    await page.setViewportSize({ width, height: 700 });
+    check(`narrow: working, with text, at ${width}`, (await page.overflow()) === '', await page.overflow());
+  }
+  await ctx.close();
+});
 
 // ------------------------------------------------------------- desktop
 for (const scheme of ['light', 'dark']) {

@@ -369,6 +369,22 @@ pub(super) enum Compacted {
 /// log. When it fails the chat goes on as before: the oldest turns are left
 /// out of the request.
 pub(super) async fn compact(ctx: &AppCtx, session_id: &str, focus: &str) -> Compacted {
+    // A very long chat is taken in parts, each on top of the last summary.
+    for part in 0..MAX_PARTS {
+        match compact_part(ctx, session_id, focus).await {
+            (Compacted::Yes, true) => {}
+            // What the earlier parts did stands; the rest stays word for word.
+            (Compacted::Failed(_), _) if part > 0 => return Compacted::Yes,
+            (out, _) => return out,
+        }
+    }
+    Compacted::Yes
+}
+
+const MAX_PARTS: usize = 12;
+
+/// Also says whether there is more to sum up after this part.
+async fn compact_part(ctx: &AppCtx, session_id: &str, focus: &str) -> (Compacted, bool) {
     let budget = ctx.prefs.with_untracked(|p| p.budget);
     // Automatic runs keep the last two exchanges word for word; asking for it
     // keeps one.
@@ -376,7 +392,7 @@ pub(super) async fn compact(ctx: &AppCtx, session_id: &str, focus: &str) -> Comp
         let ws = Workspace::derive(e);
         plan_compaction(e, &ws, budget, 2).or_else(|| plan_compaction(e, &ws, budget, 1))
     });
-    let Some(mut plan) = plan else { return Compacted::Failed("there is too little to sum up".into()) };
+    let Some(mut plan) = plan else { return (Compacted::Failed("there is too little to sum up".into()), false) };
     if !focus.is_empty() {
         if let Some(t) = plan.messages.last_mut().and_then(|m| m.content.text.as_mut()) {
             t.push_str(&format!(" The user asks you to keep this in particular: {focus}"));
@@ -402,5 +418,5 @@ pub(super) async fn compact(ctx: &AppCtx, session_id: &str, focus: &str) -> Comp
         Err(e) => Compacted::Failed(e.words()),
     };
     finish(ctx);
-    out
+    (out, plan.more)
 }

@@ -34,6 +34,7 @@ export async function boot(htmlPath, profile, opts = {}) {
   const downloads = [];
   const media = [];
   const width = opts.width || 390;
+  let gone = false;
   const dom = new JSDOM(html, {
     url: opts.url || 'http://127.0.0.1:8899/',
     runScripts: 'dangerously',
@@ -70,6 +71,8 @@ export async function boot(htmlPath, profile, opts = {}) {
       w.HTMLAnchorElement.prototype.click = function () {
         if (this.download && downloads.length) downloads[downloads.length - 1].name = this.download;
       };
+      const later = w.queueMicrotask;
+      w.queueMicrotask = (f) => later(() => { if (!gone) f(); });
       if (opts.beforeParse) opts.beforeParse(w);
     },
   });
@@ -123,6 +126,9 @@ export async function boot(htmlPath, profile, opts = {}) {
       const k = window.localStorage.key(i);
       profile.local.set(k, window.localStorage.getItem(k));
     }
+    // jsdom takes the document away at once. Work of the app that settles
+    // later finds no page; that is the closed tab, not a failure.
+    gone = true;
     window.close();
   };
   await until(() => $('.composer-input') || $('#init-error.is-visible'), 'app boot', 20000);

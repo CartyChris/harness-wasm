@@ -618,7 +618,8 @@ noscript p {
   background: transparent; border: 1px solid transparent;
 }
 .chip:active { background: var(--bg-raised-2); }
-.mode-chip { border-color: var(--line); }
+.mode-chip { border-color: var(--line); flex: 0 1 auto; }
+.mode-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mode-chip.mode-ask { color: var(--text); }
 .mode-chip.mode-auto { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
 .mode-chip.mode-read-only { color: var(--info); border-color: color-mix(in srgb, var(--info) 40%, transparent); }
@@ -656,6 +657,11 @@ noscript p {
    title still spell them out), then the two chips that can wait. */
 .composer-row.is-full .chip-unit { display: none; }
 .composer-row.is-acting :is(.add-chip, .files-chip) { display: none; }
+@media (max-width: 379px) {
+  .composer-row { gap: 2px; }
+  .composer-row .chip { padding: 0 8px; }
+  .composer-row.is-acting :is(.log-chip, .mode-name) { display: none; }
+}
 @media (min-width: 720px) {
   .composer-row.is-full .chip-unit { display: inline; }
   .composer-row.is-acting :is(.add-chip, .files-chip) { display: inline-flex; }

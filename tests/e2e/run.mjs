@@ -89,12 +89,18 @@ async function shot(name) {
       app: appEl ? appEl.scrollWidth : 0,
       thread: thread ? thread.scrollWidth : 0,
       sheet: sheetBody ? sheetBody.scrollWidth - sheetBody.clientWidth : 0,
+      wide: Array.from(document.querySelectorAll('.app *')).filter(function (e) {
+        const r = e.getBoundingClientRect();
+        if (r.right <= vw + 0.5 || r.width === 0) return false;
+        for (let p = e.parentElement; p && !p.classList.contains('app'); p = p.parentElement) if (getComputedStyle(p).overflowX !== 'visible') return false;
+        return true;
+      }).slice(0, 4).map(function (e) { const r = e.getBoundingClientRect(); return e.tagName + '.' + e.className + ' ' + Math.round(r.left) + '-' + Math.round(r.right); }),
       small: small,
       smallInputs: smallInputs,
     };
   });
   const overflow = layout.doc > layout.vw || layout.app > layout.vw || layout.thread > layout.vw || layout.sheet > 1;
-  check('layout[' + name + '] no horizontal overflow at 390', !overflow, JSON.stringify({ doc: layout.doc, app: layout.app, thread: layout.thread, sheet: layout.sheet }));
+  check('layout[' + name + '] no horizontal overflow at 390', !overflow, JSON.stringify({ doc: layout.doc, app: layout.app, thread: layout.thread, sheet: layout.sheet, wide: layout.wide }));
   check('layout[' + name + '] tap targets >= 44px', layout.small.length === 0, layout.small.join(', '));
   check('layout[' + name + '] inputs >= 16px', layout.smallInputs.length === 0, layout.smallInputs.join(', '));
   await page.screenshot({ path: join(SHOTS, name + '.png') });

@@ -275,6 +275,9 @@ pub struct CompactPlan {
     /// The summary will stand for every event up to this one.
     pub upto_seq: u64,
     pub before_tokens: usize,
+    /// The older part did not fit in one request: after this summary, plan
+    /// again to take in the rest.
+    pub more: bool,
 }
 
 /// Plan a compaction that keeps the last `keep_turns` user messages as they
@@ -292,9 +295,21 @@ pub fn plan_compaction(events: &[Event], ws: &Workspace, budget_tokens: usize, k
     }
     let first_kept = users[users.len() - keep_turns.max(1)];
     let upto_seq = if keep_turns == 0 { all.last()?.seq } else { all.iter().rev().find(|e| e.seq < first_kept)?.seq };
-    let older: Vec<Event> = events.iter().filter(|e| e.seq <= upto_seq).cloned().collect();
     let before_tokens = assemble(events, ws, usize::MAX / 8).est_tokens;
-    let mut plan = assemble(&older, &Workspace::default(), budget_tokens);
+    let part = |upto: u64| {
+        let older: Vec<Event> = events.iter().filter(|e| e.seq <= upto).cloned().collect();
+        assemble(&older, &Workspace::default(), budget_tokens)
+    };
+    let (mut plan, all_of_it) = (part(upto_seq), upto_seq);
+    let mut upto_seq = upto_seq;
+    if plan.dropped_groups > 0 {
+        // Never mark a message as summed up that the model did not get to
+        // read: take the longest run from the start that fits whole.
+        let ends: Vec<u64> = users[1..].iter().filter(|u| **u <= upto_seq).filter_map(|u| all.iter().rev().find(|e| e.seq < *u)).map(|e| e.seq).collect();
+        let fits = ends.partition_point(|u| part(*u).dropped_groups == 0);
+        upto_seq = *ends.get(fits.saturating_sub(1))?;
+        plan = part(upto_seq);
+    }
     if plan.messages.len() < 3 {
         return None;
     }
@@ -313,7 +328,7 @@ pub fn plan_compaction(events: &[Event], ws: &Workspace, budget_tokens: usize, k
         }
     }
     plan.messages.push(WireMessage::text("user", COMPACT_PROMPT));
-    Some(CompactPlan { messages: plan.messages, upto_seq, before_tokens })
+    Some(CompactPlan { messages: plan.messages, upto_seq, before_tokens, more: upto_seq < all_of_it })
 }
 
 #[cfg(test)]
@@ -378,6 +393,38 @@ mod tests {
         assert!(plan.kept_groups >= 1);
         let again = assemble(&log, &ws(), 1500);
         assert_eq!(plan, again, "same log → same request");
+    }
+
+    #[test]
+    fn a_summary_never_covers_messages_the_model_did_not_see() {
+        let mut log = Vec::new();
+        for i in 0..12 {
+            append(&mut log, EventKind::user(format!("u{i}"), format!("fact-{i} {}", "x".repeat(4000))), 0.0);
+        }
+        let mut seen = String::new();
+        for pass in 0.. {
+            assert!(pass < 12, "every pass moves on");
+            // One short message left over is kept as it is.
+            let Some(plan) = plan_compaction(&log, &Workspace::default(), 5_000, 2) else {
+                assert!(pass > 1 && seen.contains("fact-8 "), "stopped early at {pass}");
+                break;
+            };
+            let sent: String = plan.messages.iter().filter_map(|m| m.content.text.clone()).collect();
+            let covered = log.iter().filter(|e| e.seq <= plan.upto_seq).count();
+            seen.push_str(&sent);
+            for e in &log {
+                if let EventKind::UserMessage { text, .. } = &e.kind {
+                    let fact = text.split(' ').next().unwrap();
+                    assert!(e.seq > plan.upto_seq || seen.contains(&format!("{fact} ")), "{fact} left out of {covered}");
+                }
+            }
+            append(&mut log, EventKind::Compact { upto_seq: plan.upto_seq, summary: format!("sum {pass}"), model: "m".into(), before_tokens: 0 }, 0.0);
+            if !plan.more {
+                assert!(pass > 0, "one request was not enough");
+                break;
+            }
+        }
+        assert!(!seen.contains("fact-10 "), "the last two stay word for word");
     }
 
     fn turn(log: &mut Vec<Event>, n: usize, body: &str) {

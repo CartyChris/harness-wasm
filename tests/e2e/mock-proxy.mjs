@@ -151,7 +151,7 @@ export function startMock(port, htmlPath) {
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     };
     if (req.method === 'OPTIONS') { res.writeHead(204, cors); res.end(); return; }
-    if (req.url === '/' || req.url.indexOf('/harness.html') === 0) {
+    if (req.url.split('?')[0] === '/' || req.url.indexOf('/harness.html') === 0) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(readFileSync(htmlPath));
       return;

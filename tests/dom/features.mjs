@@ -283,6 +283,27 @@ add('other chat', async ({ open, mock }) => {
   check('queue: and the open chat stays empty', a.$$('.msg').length === 0);
   await a.close();
 });
+add('undo elsewhere', async ({ open, mock }) => {
+  const a = await open();
+  const write = (b) => (b.messages.at(-1).role === 'tool' ? say('ok') : call('write_file', { path: 'keep.txt', content: lastUser(b) }));
+  mock.script = write;
+  await a.send('first');
+  await a.idle();
+  await a.newChat();
+  await a.send('second');
+  await a.idle();
+  await a.click('.files-chip');
+  await a.click(a.$('.files-sheet .danger'));
+  check('undo: deleting a file offers it back', !!a.$('.toast.has-undo'));
+  await a.click('.files-sheet button[aria-label="Close"]');
+  await a.newChat();
+  await a.click('.toast.has-undo button');
+  await sleep(60);
+  const all = await a.events();
+  const undone = all.filter((s) => s.events.some((e) => e.kind === 'edit/undo'));
+  check('undo: it goes to the chat the file was in', undone.length === 1 && undone[0].events.some((e) => e.text === 'second'), JSON.stringify(all.map((s) => s.events.map((e) => e.kind))));
+  await a.close();
+}, { seed: { 'harness.mode': 'auto' } });
 add('unanswered', async ({ open, mock }) => {
   const a = await open();
   mock.script = () => say('Here you go.');

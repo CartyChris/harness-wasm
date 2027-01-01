@@ -126,9 +126,10 @@ fn FileList(ctx: AppCtx, editing: RwSignal<Option<Editing>>) -> impl IntoView {
                             <button class="mini-btn" on:click=move |_| p.with_value(|p| kit::save_text(p.rsplit('/').next().unwrap_or(p), &b.get_value(), "text/plain"))>"Download"</button>
                             <button class="mini-btn danger" aria-label=format!("Delete {path}") disabled=move || ctx.busy() on:click=move |_| {
                                 let path = p.get_value();
+                                let chat = ctx.current_id.get_untracked();
                                 if let Some(seq) = agent::user_edit(&ctx, &path, None) {
                                     crate::state::show_undo(&ctx, &format!("Deleted {path}"), move || {
-                                        agent::undo(&ctx, seq);
+                                        agent::undo_in(&ctx, &chat, seq);
                                         ctx.toast.set(None);
                                     });
                                 }
@@ -236,9 +237,10 @@ fn Changes(ctx: AppCtx) -> impl IntoView {
         .map(|(v, label)| view! { <button class="seg-btn sm" class:is-active=move || last_only.get() == v aria-pressed=move || (last_only.get() == v).to_string() on:click=move |_| last_only.set(v)>{label}</button> })
         .collect_view();
     let revert = move |e: &FileEdit| {
+        let chat = ctx.current_id.get_untracked();
         if let Some(seq) = agent::user_edit(&ctx, &e.path, e.before.clone()) {
             crate::state::show_undo(&ctx, &format!("Put {} back", e.path), move || {
-                agent::undo(&ctx, seq);
+                agent::undo_in(&ctx, &chat, seq);
                 ctx.toast.set(None);
             });
         }

@@ -287,9 +287,15 @@ pub fn undo(ctx: &AppCtx, edit_seq: u64) {
     if ctx.busy_untracked() {
         return;
     }
-    let session_id = ctx.current_id.get_untracked();
-    if with_events(ctx, &session_id, |e| can_undo(e, edit_seq)) {
-        append_event(ctx, &session_id, EventKind::EditUndo { edit_seq });
+    undo_in(ctx, &ctx.current_id.get_untracked(), edit_seq);
+}
+
+/// The same for a chat that may no longer be the open one: an Undo button on
+/// a passing note must not touch the chat the user moved on to.
+pub fn undo_in(ctx: &AppCtx, session_id: &str, edit_seq: u64) {
+    let working = ctx.live.with_untracked(|l| l.as_ref().is_some_and(|l| l.session_id == session_id));
+    if !working && with_events(ctx, session_id, |e| can_undo(e, edit_seq)) {
+        append_event(ctx, session_id, EventKind::EditUndo { edit_seq });
     }
 }
 

@@ -316,7 +316,7 @@ pub fn Composer(ctx: AppCtx) -> impl IntoView {
                     aria-controls="slash"
                     aria-activedescendant=move || (!found.with(Vec::is_empty)).then(|| format!("slash-{}", at.get()))
                 ></textarea>
-                <div class="composer-row" class:is-full=move || acting() || ctx.facts.with(|f| f.files > 0) class:is-acting=acting>
+                <div class="composer-row" class:is-full=move || acting() || ctx.plan_mode.get() || ctx.mode.get() == ApprovalMode::ReadOnly || ctx.facts.with(|f| f.files > 0) class:is-acting=acting>
                     <label class="chip add-chip" title="Add pictures or files">
                         <span class="icon-plus" aria-hidden="true"></span>
                         <input class="visually-hidden attach-input" type="file" multiple aria-label="Add pictures or files" on:change=move |ev| {
@@ -326,7 +326,7 @@ pub fn Composer(ctx: AppCtx) -> impl IntoView {
                     </label>
                     <button class=mode_class aria-label="Approval mode" aria-haspopup="menu" aria-expanded=move || ctx.mode_menu_open.get().to_string() on:click=move |_| ctx.mode_menu_open.update(|v| *v = !*v)>
                         <span class="chip-icon shield" aria-hidden="true"></span>
-                        <span>{move || ctx.mode.get().label()}{move || ctx.plan_mode.get().then_some(" · Plan")}</span>
+                        <span class="mode-name">{move || ctx.mode.get().label()}{move || ctx.plan_mode.get().then_some(" · Plan")}</span>
                     </button>
                     <button
                         class="chip ctx-chip"
