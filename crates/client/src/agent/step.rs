@@ -8,7 +8,7 @@ use crate::net::{self, NetError, Outcome as NetOutcome};
 use crate::state::{append_event, with_events, AppCtx, Phase, Stream};
 use crate::storage;
 use harness_core::context::{assemble_with, plan_compaction};
-use harness_core::events::{Event, EventKind, Outcome, Usage};
+use harness_core::events::{Event, EventKind, Link, Outcome, Usage};
 use harness_core::live::LiveDoc;
 use harness_core::sse::ChunkDelta;
 use harness_core::tools::{self, ToolCall, ToolCallAccumulator};
@@ -37,6 +37,7 @@ struct Sink {
     calls: ToolCallAccumulator,
     call_chars: usize,
     usage: Usage,
+    links: Vec<Link>,
     waiting: bool,
     open: bool,
     last_checkpoint: f64,
@@ -51,6 +52,11 @@ fn on_chunk(sink: &Shared, chunk: ChunkDelta) {
     let mut s = sink.borrow_mut();
     if let Some(u) = chunk.usage {
         s.usage = Usage { ms: s.usage.ms, first_ms: s.usage.first_ms, ..u };
+    }
+    for l in chunk.links {
+        if s.links.len() < 30 && !s.links.iter().any(|x| x.url == l.url) {
+            s.links.push(l);
+        }
     }
     let content = chunk.content.filter(|c| !c.is_empty());
     if content.is_none() && chunk.reasoning.is_none() && chunk.tool_calls.is_empty() {
@@ -152,6 +158,7 @@ struct Step {
     thinking: String,
     calls: Vec<ToolCall>,
     usage: Usage,
+    links: Vec<Link>,
 }
 
 async fn run(ctx: &AppCtx, place: (String, String, u32), body: &serde_json::Value, abort: &web_sys::AbortController) -> Step {
@@ -166,6 +173,7 @@ async fn run(ctx: &AppCtx, place: (String, String, u32), body: &serde_json::Valu
         calls: ToolCallAccumulator::default(),
         call_chars: 0,
         usage: Usage::default(),
+        links: Vec::new(),
         waiting: false,
         open: true,
         last_checkpoint: 0.0,
@@ -183,8 +191,10 @@ async fn run(ctx: &AppCtx, place: (String, String, u32), body: &serde_json::Valu
         result,
         text: std::mem::take(&mut s.text),
         thinking: std::mem::take(&mut s.thinking),
-        calls: s.calls.finish(&salt),
+        // Calls OpenRouter already carried out are not ours to answer.
+        calls: s.calls.finish(&salt).into_iter().filter(|c| !c.name.starts_with("openrouter:")).collect(),
         usage: s.usage,
+        links: std::mem::take(&mut s.links),
     }
 }
 
@@ -231,6 +241,13 @@ pub(super) async fn stream_step(ctx: &AppCtx, session_id: &str, turn: &str, step
         let mut body = request_body(ctx, &model, &messages);
         if ctx.tools_enabled.get_untracked() {
             body["tools"] = tools::tools_json();
+        }
+        if ctx.prefs.with_untracked(|p| p.web) {
+            // OpenRouter runs these itself, next to our own tools.
+            let mut all = body["tools"].as_array().cloned().unwrap_or_default();
+            all.push(serde_json::json!({ "type": "openrouter:web_search", "parameters": { "max_results": 5 } }));
+            all.push(serde_json::json!({ "type": "openrouter:web_fetch" }));
+            body["tools"] = all.into();
         }
         let abort = web_sys::AbortController::new().expect("AbortController");
         set_live(ctx, session_id, turn, step, Phase::Streaming, Some(abort.clone()));
@@ -291,6 +308,9 @@ pub(super) async fn stream_step(ctx: &AppCtx, session_id: &str, turn: &str, step
         let err = match s.result {
             Ok(NetOutcome::Done | NetOutcome::CutShort) => {
                 settle(&s.text, &s.thinking, std::mem::take(&mut s.calls), false);
+                if !s.links.is_empty() {
+                    append(EventKind::Sources { turn: turn.to_string(), step, links: s.links });
+                }
                 return true;
             }
             Ok(NetOutcome::Cancelled) => {

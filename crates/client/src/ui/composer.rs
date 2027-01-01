@@ -7,7 +7,7 @@
 use crate::agent;
 use crate::js;
 use crate::kit;
-use crate::state::{keep_draft, show_toast, AppCtx, FilesTab, Phase};
+use crate::state::{keep_draft, show_toast, with_current, AppCtx, FilesTab, Phase};
 use crate::storage;
 use crate::ui::actions::{self, set_plan};
 use crate::ui::files_sheet::add_files;
@@ -17,6 +17,7 @@ use harness_core::commands::{self, CommandSpec};
 use harness_core::events::TranscriptItem;
 use harness_core::permissions::ApprovalMode;
 use harness_core::tools::PlanStatus;
+use harness_core::workspace::Workspace;
 use leptos::ev::KeyboardEvent;
 use leptos::prelude::*;
 use std::sync::Arc;
@@ -27,6 +28,13 @@ const MAX_PICTURES: usize = 4;
 /// enough for four of them to pass the proxy's 1 MiB limit.
 const PICTURE_TRIES: [(u32, f64); 3] = [(1280, 0.82), (1024, 0.75), (768, 0.65)];
 const PICTURE_CHARS: usize = harness_core::context::MAX_PICTURE_CHARS / MAX_PICTURES;
+
+/// What the menu above the box offers.
+#[derive(Clone, PartialEq)]
+enum Pick {
+    Command(&'static CommandSpec),
+    File(String),
+}
 
 fn autosize(el: &web_sys::HtmlElement) {
     let style = el.style();
@@ -97,14 +105,34 @@ pub fn Composer(ctx: AppCtx) -> impl IntoView {
     let slash = Memo::new(move |_| draft.with(|d| commands::typing(d).map(str::to_string)));
     let hidden = RwSignal::new(false);
     let at = RwSignal::new(0usize);
-    let found = Signal::derive(move || match slash.get() {
-        Some(q) if !hidden.get() => commands::matching(&q),
-        _ => Vec::new(),
+    // `@` at the end of the text offers the workspace files.
+    let mention = Memo::new(move |_| draft.with(|d| commands::mentioning(d).map(str::to_lowercase)));
+    let found = Signal::derive(move || {
+        if hidden.get() {
+            return Vec::new();
+        }
+        if let Some(q) = slash.get() {
+            return commands::matching(&q).into_iter().map(Pick::Command).collect();
+        }
+        let Some(q) = mention.get() else { return Vec::new() };
+        let mut files: Vec<String> = with_current(&ctx, |s| Workspace::derive(&s.events).files.into_keys().filter(|p| p.to_lowercase().contains(&q)).collect()).unwrap_or_default();
+        // A name that starts with what was typed comes before one that only holds it.
+        files.sort_by_key(|p| !p.rsplit('/').next().unwrap_or(p).to_lowercase().starts_with(&q));
+        files.truncate(20);
+        files.into_iter().map(Pick::File).collect()
     });
-    let pick = move |c: &'static CommandSpec| {
-        draft.set(String::new());
+    let pick = move |p: Pick| {
         at.set(0);
-        actions::run(&ctx, c.id, "");
+        match p {
+            Pick::Command(c) => {
+                draft.set(String::new());
+                actions::run(&ctx, c.id, "");
+            }
+            Pick::File(path) => {
+                draft.update(|d| *d = commands::mention(d, &path));
+                js::focus_composer();
+            }
+        }
     };
 
     // Send, or queue while a turn runs.
@@ -144,7 +172,7 @@ pub fn Composer(ctx: AppCtx) -> impl IntoView {
                 "ArrowDown" => at.update(|i| *i = (*i + 1) % menu),
                 "ArrowUp" => at.update(|i| *i = (*i + menu - 1) % menu),
                 "Enter" | "Tab" => {
-                    let c = found.with_untracked(|f| f.get(at.get_untracked()).copied());
+                    let c = found.with_untracked(|f| f.get(at.get_untracked()).cloned());
                     if let Some(c) = c {
                         pick(c);
                     }
@@ -187,19 +215,23 @@ pub fn Composer(ctx: AppCtx) -> impl IntoView {
             let rows = all
                 .into_iter()
                 .enumerate()
-                .map(|(i, c)| {
+                .map(|(i, p)| {
+                    let (name, text) = match &p {
+                        Pick::Command(c) => (format!("/{}", c.name), view! { <span class="menu-title">{c.title}</span><span class="menu-sub">{c.about}</span> }.into_any()),
+                        Pick::File(path) => (String::new(), view! { <span class="ctx-file-path">{path.clone()}</span> }.into_any()),
+                    };
                     view! {
                         <button class="menu-item" id=format!("slash-{i}") role="option" tabindex="-1" class:is-active=move || at.get() == i
                             aria-selected=move || (at.get() == i).to_string()
                             on:mousedown=|e| e.prevent_default()
-                            on:click=move |_| pick(c)>
-                            <code class="slash-name">{format!("/{}", c.name)}</code>
-                            <span class="menu-text"><span class="menu-title">{c.title}</span><span class="menu-sub">{c.about}</span></span>
+                            on:click=move |_| pick(p.clone())>
+                            {(!name.is_empty()).then(|| view! { <code class="slash-name">{name}</code> })}
+                            <span class="menu-text">{text}</span>
                         </button>
                     }
                 })
                 .collect_view();
-            view! { <div class="menu slash" role="listbox" id="slash" aria-label="Commands">{rows}</div> }
+            view! { <div class="menu slash" role="listbox" id="slash" aria-label=if slash.get_untracked().is_some() { "Commands" } else { "Workspace files" }>{rows}</div> }
         })
     };
 
@@ -435,6 +467,14 @@ fn ModeMenu(ctx: AppCtx) -> impl IntoView {
                     <span class="menu-text">
                         <span class="menu-title">"Plan first"</span>
                         <span class="menu-sub">"Look around, then propose a plan. Nothing changes until you approve it."</span>
+                    </span>
+                </button>
+                <button class="menu-item web-toggle" role="menuitemcheckbox" aria-checked=move || ctx.prefs.with(|p| p.web).to_string()
+                    on:click=move |_| { ctx.set_prefs(|p| p.web = !p.web); close(); }>
+                    <span class="tick" class:is-done=move || ctx.prefs.with(|p| p.web) aria-hidden="true"></span>
+                    <span class="menu-text">
+                        <span class="menu-title">"Search the web"</span>
+                        <span class="menu-sub">"The model may look things up. OpenRouter bills each search."</span>
                     </span>
                 </button>
             </div>

@@ -416,6 +416,8 @@ fn AgentSettings(ctx: AppCtx) -> impl IntoView {
             options=vec![(None, "None".to_string()), (Some(25u32), "$0.25".to_string()), (Some(100), "$1".to_string()), (Some(500), "$5".to_string())]
             value=Signal::derive(move || ctx.prefs.with(|p| p.turn_usd.map(|u| (u * 100.0).round() as u32)))
             set=Callback::new(move |v: Option<u32>| ctx.set_prefs(|p| p.turn_usd = v.map(|c| f64::from(c) / 100.0))) />
+        <Switch label="Search the web" hint="The model may search and read pages through OpenRouter, which bills each search (about a cent or less). The words it searches for go to the search service."
+            on=Signal::derive(move || ctx.prefs.with(|p| p.web)) set=Callback::new(move |v| ctx.set_prefs(|p| p.web = v)) />
         <Switch label="Sum up long chats" hint="When a chat outgrows its budget, older messages are summed up by the model instead of being left out. Costs one extra request."
             on=Signal::derive(move || ctx.prefs.with(|p| p.auto_compact)) set=Callback::new(move |v| ctx.set_prefs(|p| p.auto_compact = v)) />
         <Switch label="Pick up dropped replies" hint="When the connection drops mid-reply, continue it from where it stopped (twice per step at most)."

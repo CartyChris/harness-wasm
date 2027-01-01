@@ -62,6 +62,11 @@ jobs:
         if: always()
       - run: node tests/e2e/storage-compat.mjs
         if: always()
+      - name: speed against main
+        if: github.event_name == 'pull_request'
+        run: |
+          git show origin/main:dist/harness.html > target/main.html
+          node tests/e2e/speed.mjs target/main.html dist/harness.html
       - uses: actions/upload-artifact@v4
         if: always()
         with:

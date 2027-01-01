@@ -72,6 +72,15 @@ pub fn run(ctx: &AppCtx, command: Command, args: &str) {
                 agent::send(ctx, args.to_string());
             }
         }
+        Command::Web => {
+            if args.is_empty() {
+                ctx.set_prefs(|p| p.web = !p.web);
+                show_toast(ctx, if ctx.prefs.with_untracked(|p| p.web) { "The model can search the web" } else { "Web search is off" });
+            } else {
+                ctx.set_prefs(|p| p.web = true);
+                agent::send(ctx, args.to_string());
+            }
+        }
         Command::Compact => agent::compact_now(ctx, args.to_string()),
         Command::Review => ctx.files_open.set(Some(FilesTab::Changes)),
         Command::Files => ctx.files_open.set(Some(FilesTab::Files)),

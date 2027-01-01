@@ -57,6 +57,8 @@ or the access token, and `run_js` is stopped after 5 seconds.
 | Fallback models, in your order; each switch is shown in the chat | 4 |
 | A dropped reply is picked up where it broke (twice per step at most) | 4 |
 | Replies cut off by a length limit or an early end are carried on | 4 |
+| Web search run by OpenRouter (`/web`, mode menu, Settings; off at first), cited pages listed | 4 |
+| `@` in the box offers workspace files | 4 |
 | Two open windows keep each other up to date | 4 |
 | A spending limit per reply; the run stops there and waits | 4 |
 | The screen stays on while a reply runs; optional notification when it needs you | 4 |

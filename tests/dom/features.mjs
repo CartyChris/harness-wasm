@@ -257,6 +257,36 @@ add('reconnect', async ({ open, mock }) => {
   await a.close();
 });
 
+add('web', async ({ open, mock }) => {
+  const a = await open();
+  const cite = (url, title) => chunk({ content: '', annotations: [{ type: 'url_citation', url_citation: { url, title } }] });
+  mock.script = () => ({ delay: 1, frames: [...words('It rained.').map((w) => chunk({ content: w })), cite('https://news.example/rain', 'Rain report'), cite('https://news.example/rain', 'Rain report'), cite('javascript:alert(1)', 'bad'), chunk({}, 'stop')] });
+  await a.send('weather?');
+  await a.idle();
+  check('web: off unless switched on', !a.last().tools.some((t) => /^openrouter:/.test(t.type)));
+  await a.cmd('/web');
+  await a.send('and yesterday?');
+  await a.until(() => a.$$('.msg-assistant').length === 2, 'second');
+  await a.idle();
+  const types = a.last().tools.map((t) => t.type);
+  check('web: the search is offered next to the own tools', types.includes('openrouter:web_search') && types.includes('openrouter:web_fetch') && types.includes('function'), types.join());
+  const links = [...a.$$('.msg-assistant').at(-1).querySelectorAll('.sources a')];
+  check('web: cited pages are listed once, unsafe ones never', links.length === 1 && links[0].href === 'https://news.example/rain' && /noopener/.test(links[0].rel), links.map((l) => l.href).join());
+  await a.close();
+});
+add('mention', async ({ open, mock }) => {
+  const a = await open();
+  mock.script = (b) => (b.messages.at(-1).role === 'tool' ? say('ok') : { delay: 1, frames: [...toolCallFrames('w1', 'write_file', { path: 'src/index.html', content: '<p>x</p>' })] });
+  await a.click('.mode-chip');
+  await a.click(a.byText('.menu-item', /^Auto/));
+  await a.send('make it');
+  await a.idle();
+  await a.fill('.composer-input', 'look at @ind');
+  check('mention: @ offers the workspace files', /src\/index\.html/.test(a.$('.slash').textContent));
+  await a.key('Enter', {}, a.$('.composer-input'));
+  check('mention: Enter puts the path in', a.$('.composer-input').value === 'look at src/index.html ' && !a.$('.slash'), a.$('.composer-input').value);
+  await a.close();
+});
 add('cut short', async ({ open, mock }) => {
   const a = await open();
   let n = 0;
@@ -412,7 +442,7 @@ add('find', async ({ open, mock }) => {
   await a.send('Bread needs salt');
   await a.idle();
   await a.fill('.composer-input', '/');
-  check('slash: lists the commands', a.$$('.slash .menu-item').length === 15);
+  check('slash: lists the commands', a.$$('.slash .menu-item').length === 16);
   await a.fill('.composer-input', '/se');
   await a.key('ArrowDown', {}, a.$('.composer-input'));
   await a.key('ArrowUp', {}, a.$('.composer-input'));

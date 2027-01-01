@@ -83,6 +83,7 @@ node tests/dom/compat.mjs             # saved chats: old builds ⇄ this one
 node tests/dom/perf.mjs a.html b.html # size, start and streaming, side by side
 node tests/e2e/run.mjs                # real Chrome, 390x844 screenshots
 node tests/e2e/stage4.mjs             # real Chrome: sandbox, desktop, light and dark
+node tests/e2e/speed.mjs a.html b.html # real Chrome: start and streaming, side by side
 ```
 
 The DOM checks boot the real packed WebAssembly in jsdom and need no browser.

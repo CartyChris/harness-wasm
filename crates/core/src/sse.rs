@@ -116,6 +116,8 @@ pub struct ChunkDelta {
     pub reasoning: Option<String>,
     pub tool_calls: Vec<crate::tools::ToolCallFragment>,
     pub finish_reason: Option<String>,
+    /// Pages cited by a web search the provider ran.
+    pub links: Vec<crate::events::Link>,
     /// Token counts and cost; upstream sends them once, near the end.
     pub usage: Option<crate::events::Usage>,
 }
@@ -152,6 +154,14 @@ pub fn parse_chunk_value(value: &serde_json::Value) -> Option<ChunkDelta> {
         finish_reason: choice.get("finish_reason").and_then(|f| f.as_str()).map(str::to_string),
         ..Default::default()
     };
+    let cited = ["delta", "message"].iter().filter_map(|k| choice.get(k)?.get("annotations")?.as_array()).flatten();
+    out.links = cited
+        .filter_map(|a| {
+            let c = a.get("url_citation")?;
+            let text = |k: &str| c.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            Some(crate::events::Link { url: text("url"), title: text("title") }).filter(|l| !l.url.is_empty())
+        })
+        .collect();
     if let Some(delta) = choice.get("delta") {
         out.reasoning = delta
             .get("reasoning")
@@ -231,6 +241,12 @@ mod tests {
         assert!(l[0].tools && l[0].vision && l[0].context == 200_000);
         assert!((l[0].price.unwrap().1 - 15.0).abs() < 1e-9);
         assert_eq!((l[1].name.as_str(), l[1].price), ("c/d", None));
+    }
+
+    #[test]
+    fn cited_pages() {
+        let c = parse_chunk(r#"{"choices":[{"delta":{"content":"","annotations":[{"type":"url_citation","url_citation":{"url":"https://a.example/x","title":"A","content":"…"}},{"type":"file"}]}}]}"#).unwrap();
+        assert_eq!(c.links, [crate::events::Link { url: "https://a.example/x".into(), title: "A".into() }]);
     }
 
     #[test]

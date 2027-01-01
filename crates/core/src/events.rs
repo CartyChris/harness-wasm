@@ -123,6 +123,9 @@ pub enum EventKind {
     /// A model failed and the turn moved on to the next one in the list.
     #[serde(rename = "turn/fallback")]
     Fallback { turn: String, from: String, to: String, reason: String },
+    /// Pages a model step drew on, from the web search OpenRouter runs.
+    #[serde(rename = "turn/sources")]
+    Sources { turn: String, step: u32, links: Vec<Link> },
     /// A message the user sent while the turn was running; the model reads
     /// it before its next step.
     #[serde(rename = "user/steer")]
@@ -130,6 +133,14 @@ pub enum EventKind {
     /// A file the user added, changed or removed by hand.
     #[serde(rename = "workspace/edit")]
     WorkspaceEdit { edit: FileEdit },
+}
+
+/// One cited page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Link {
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -198,6 +209,7 @@ impl EventKind {
             EventKind::Compact { .. } => "context/compact",
             EventKind::Usage { .. } => "turn/usage",
             EventKind::Fallback { .. } => "turn/fallback",
+            EventKind::Sources { .. } => "turn/sources",
             EventKind::Steer { .. } => "user/steer",
             EventKind::WorkspaceEdit { .. } => "workspace/edit",
         }
@@ -212,6 +224,7 @@ impl EventKind {
                 | EventKind::Compact { .. }
                 | EventKind::Usage { .. }
                 | EventKind::Fallback { .. }
+                | EventKind::Sources { .. }
                 | EventKind::Steer { .. }
                 | EventKind::WorkspaceEdit { .. }
         )
@@ -228,6 +241,7 @@ impl EventKind {
             | EventKind::TurnEnd { turn, .. }
             | EventKind::Usage { turn, .. }
             | EventKind::Fallback { turn, .. }
+            | EventKind::Sources { turn, .. }
             | EventKind::Steer { turn, .. } => Some(turn),
             _ => None,
         }
@@ -302,6 +316,7 @@ impl EventKind {
                 }
                 s
             }
+            EventKind::Sources { links, .. } => format!("{} page(s) cited", links.len()),
             EventKind::Fallback { from, to, reason, .. } => format!("{from} → {to} · {}", truncate(reason, 40)),
             EventKind::Steer { text, .. } => truncate(text.trim(), 70),
             EventKind::WorkspaceEdit { edit } => match (&edit.before, &edit.after) {
@@ -591,6 +606,7 @@ pub enum StepItem {
     Steer { seq: u64, text: String },
     /// The turn moved to another model.
     Fallback { seq: u64, from: String, to: String, reason: String },
+    Sources { seq: u64, links: Vec<Link> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -786,6 +802,11 @@ pub fn derive_transcript(events: &[Event]) -> Vec<TranscriptItem> {
                 if let Some(t) = turn_mut(&mut items, &turn_index, turn) {
                     t.model = to.clone();
                     t.items.push(StepItem::Fallback { seq: e.seq, from: from.clone(), to: to.clone(), reason: reason.clone() });
+                }
+            }
+            EventKind::Sources { turn, links, .. } => {
+                if let Some(t) = turn_mut(&mut items, &turn_index, turn) {
+                    t.items.push(StepItem::Sources { seq: e.seq, links: links.clone() });
                 }
             }
             EventKind::Steer { turn, text, .. } => {

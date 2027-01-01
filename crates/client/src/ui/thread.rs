@@ -204,7 +204,7 @@ fn groups(turn: &TurnView) -> Vec<Group> {
                 }
                 in_tools = true;
             }
-            StepItem::Text { seq, .. } | StepItem::Reasoning { seq, .. } | StepItem::Steer { seq, .. } | StepItem::Fallback { seq, .. } => {
+            StepItem::Text { seq, .. } | StepItem::Reasoning { seq, .. } | StepItem::Steer { seq, .. } | StepItem::Fallback { seq, .. } | StepItem::Sources { seq, .. } => {
                 in_tools = false;
                 out.push(Group::One(seq * 2 + u64::from(matches!(item, StepItem::Reasoning { .. }))));
             }
@@ -250,7 +250,7 @@ fn group_view(ctx: AppCtx, item: Item, group: Group) -> AnyView {
                         .iter()
                         .find(|i| match i {
                             StepItem::Reasoning { seq: s, .. } => *s == seq && thinking,
-                            StepItem::Text { seq: s, .. } | StepItem::Steer { seq: s, .. } | StepItem::Fallback { seq: s, .. } => *s == seq && !thinking,
+                            StepItem::Text { seq: s, .. } | StepItem::Steer { seq: s, .. } | StepItem::Fallback { seq: s, .. } | StepItem::Sources { seq: s, .. } => *s == seq && !thinking,
                             StepItem::Tool(_) => false,
                         })
                         .cloned()
@@ -269,6 +269,18 @@ fn group_view(ctx: AppCtx, item: Item, group: Group) -> AnyView {
                         <div class="note fallback" role="status">{format!("{} failed ({reason}). Went on with {}.", short_model(&from), short_model(&to))}</div>
                     }
                     .into_any(),
+                    StepItem::Sources { links, .. } => {
+                        let rows = links
+                            .into_iter()
+                            .filter_map(|l| {
+                                let href = harness_core::markdown::safe_href(&l.url)?;
+                                let site = l.url.split('/').nth(2).unwrap_or_default().trim_start_matches("www.").to_string();
+                                let title = if l.title.trim().is_empty() { l.url.clone() } else { l.title };
+                                Some(view! { <li><a href=href target="_blank" rel="noopener noreferrer">{title}</a><span class="session-meta">{site}</span></li> })
+                            })
+                            .collect_view();
+                        view! { <details class="think sources"><summary>"Sources"</summary><ol>{rows}</ol></details> }.into_any()
+                    }
                     StepItem::Tool(_) => ().into_any(),
                 })
             })

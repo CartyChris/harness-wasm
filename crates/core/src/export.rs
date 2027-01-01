@@ -70,6 +70,10 @@ pub fn to_markdown(session: &Session, strip: &[&str]) -> String {
                             out.push_str(&format!("\n- `{}`{end}\n", v.call.headline()));
                         }
                         StepItem::Steer { text, .. } => out.push_str(&format!("\n> You, while it worked: {}\n", text.trim().replace('\n', "\n> "))),
+                        StepItem::Sources { links, .. } => {
+                            out.push_str("\nSources:\n");
+                            links.iter().for_each(|l| out.push_str(&format!("- {} {}\n", l.title, l.url)));
+                        }
                         StepItem::Fallback { from, to, .. } => out.push_str(&format!("\n- moved from {from} to {to}\n")),
                         StepItem::Reasoning { .. } => {}
                     }

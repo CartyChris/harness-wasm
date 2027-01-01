@@ -166,6 +166,8 @@ pub struct Prefs {
     pub effort: String,
     pub temperature: Option<f64>,
     pub auto_compact: bool,
+    /// Offer the web search that OpenRouter runs to the model.
+    pub web: bool,
     pub reconnect: bool,
     pub keep_awake: bool,
     pub notify: bool,
@@ -191,6 +193,7 @@ impl Default for Prefs {
             effort: String::new(),
             temperature: None,
             auto_compact: true,
+            web: false,
             reconnect: true,
             keep_awake: true,
             notify: false,

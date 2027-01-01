@@ -5,6 +5,7 @@
 pub enum Command {
     New,
     Plan,
+    Web,
     Compact,
     Review,
     Files,
@@ -20,7 +21,7 @@ pub enum Command {
     Shortcuts,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct CommandSpec {
     pub id: Command,
     /// Typed after `/`.
@@ -37,9 +38,10 @@ const fn c(id: Command, name: &'static str, title: &'static str, about: &'static
     CommandSpec { id, name, title, about, also, keys }
 }
 
-pub static COMMANDS: [CommandSpec; 15] = [
+pub static COMMANDS: [CommandSpec; 16] = [
     c(Command::New, "new", "New chat", "Start with a clean page", "clear reset", "mod+shift+o"),
     c(Command::Plan, "plan", "Plan first", "Get a plan to approve before anything changes", "think", ""),
+    c(Command::Web, "web", "Search the web", "Let the model look things up; billed per search", "internet online browse google", ""),
     c(Command::Compact, "compact", "Sum up older messages", "Free room in a long chat and keep what matters", "summarize context memory", ""),
     c(Command::Review, "review", "Review changes", "Everything this chat changed, file by file", "diff undo revert", ""),
     c(Command::Files, "files", "Workspace files", "Add, edit, download", "upload import zip download", ""),
@@ -85,6 +87,18 @@ pub fn typing(draft: &str) -> Option<&str> {
     (!rest.contains(char::is_whitespace) && !rest.contains('/')).then_some(rest)
 }
 
+/// The file name being typed after an `@` at the end of a draft.
+pub fn mentioning(draft: &str) -> Option<&str> {
+    let word = draft.rsplit(char::is_whitespace).next()?;
+    word.strip_prefix('@')
+}
+
+/// Put the chosen path where `@…` was typed.
+pub fn mention(draft: &str, path: &str) -> String {
+    let typed = mentioning(draft).map(|m| m.len() + 1).unwrap_or(0);
+    format!("{}{path} ", &draft[..draft.len() - typed])
+}
+
 /// A draft that is a whole command: `(command, text after it)`.
 pub fn parse(draft: &str) -> Option<(Command, &str)> {
     let rest = draft.trim().strip_prefix('/')?;
@@ -103,6 +117,15 @@ mod tests {
         assert_eq!(matching("fork")[0].id, Command::Branch);
         assert_eq!(matching("upload")[0].id, Command::Files);
         assert!(matching("zzz").is_empty());
+    }
+
+    #[test]
+    fn files_by_at_sign() {
+        assert_eq!(mentioning("fix @ind"), Some("ind"));
+        assert_eq!(mentioning("@"), Some(""));
+        assert_eq!(mentioning("fix @index.html now"), None);
+        assert_eq!(mentioning("me@home.example"), None);
+        assert_eq!(mention("fix\n@ind", "src/index.html"), "fix\nsrc/index.html ");
     }
 
     #[test]
