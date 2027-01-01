@@ -125,7 +125,8 @@ export async function boot(htmlPath, profile, opts = {}) {
     }
     window.close();
   };
-  await until('.composer-input', 'app boot', 20000);
+  await until(() => $('.composer-input') || $('#init-error.is-visible'), 'app boot', 20000);
+  if (!$('.composer-input')) throw new Error('app did not start: ' + $('#init-error').textContent + ' ' + errors.join(' | '));
   return {
     window, document, $, $$, until, click, byText, fill, key, setFile, close, errors, clipboard, downloads, media, profile,
     bootMs: performance.now() - t0,

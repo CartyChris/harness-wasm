@@ -12,34 +12,43 @@ use harness_core::events::{open_turn, EventKind};
 use harness_core::permissions::{ApprovalMode, Rules};
 use harness_core::{resolve_model, Session, Settings};
 use leptos::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-thread_local! {
-    /// session id → hash of the JSON last committed to IndexedDB, so a save
-    /// only rewrites the sessions that changed.
-    static WRITTEN: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+/// Cheap fingerprint of a session: any append, rename or pin changes it, so
+/// a save only has to serialize the chats that really changed.
+#[derive(Clone, Copy, PartialEq)]
+struct Stamp(u64, usize, u64, bool);
+
+fn stamp(s: &Session) -> Stamp {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.title.hash(&mut h);
+    Stamp(s.updated_at.to_bits(), s.events.len(), h.finish(), s.pinned)
 }
 
-fn hash_of(raw: &str) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    raw.hash(&mut h);
-    h.finish()
+thread_local! {
+    /// session id → stamp of the record last handed to IndexedDB.
+    static WRITTEN: RefCell<HashMap<String, Stamp>> = RefCell::new(HashMap::new());
+    /// session id → stamp and JSON of its text mirror.
+    static MIRROR: RefCell<HashMap<String, (Stamp, String)>> = RefCell::new(HashMap::new());
+    /// A save is waiting for the end of this tick.
+    static QUEUED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// What localStorage keeps for a session when IndexedDB holds the truth:
 /// title + the Stage 2 text mirror, no event log.
-fn mirror_only(s: &Session) -> Session {
-    let mut m = s.with_legacy_mirror();
-    m.events.clear();
-    m
-}
-
-/// The IndexedDB record for a session (event log only, no mirror).
-fn idb_record(s: &Session) -> Session {
-    Session { messages: Vec::new(), ..s.clone() }
+fn mirror_json(s: &Session) -> Result<String, String> {
+    let m = Session {
+        id: s.id.clone(),
+        title: s.title.clone(),
+        updated_at: s.updated_at,
+        pinned: s.pinned,
+        messages: if s.events.is_empty() { s.messages.clone() } else { harness_core::types::legacy_mirror(&s.events) },
+        ..Default::default()
+    };
+    serde_json::to_string(&m).map_err(|_| "Could not serialize sessions.".to_string())
 }
 
 pub const KEY_SESSIONS: &str = "harness.sessions";
@@ -51,6 +60,11 @@ pub const KEY_RULES: &str = "harness.rules";
 pub const KEY_TOOLS: &str = "harness.tools";
 /// Checkpoint of the streaming text so a reload never loses a turn.
 pub const KEY_LIVE: &str = "harness.live";
+/// Everything added in Stage 4: appearance, limits, instructions (`Prefs`).
+pub const KEY_PREFS: &str = "harness.prefs";
+pub const KEY_PLAN: &str = "harness.plan";
+/// Unsent text per chat.
+pub const KEY_DRAFTS: &str = "harness.drafts";
 
 pub const NEW_CHAT_TITLE: &str = "New chat";
 
@@ -115,9 +129,74 @@ pub struct Boot {
     pub mode: ApprovalMode,
     pub rules: Rules,
     pub tools_enabled: bool,
+    pub plan: bool,
+    pub prefs: Prefs,
+    pub drafts: HashMap<String, String>,
     pub notes: Vec<String>,
     /// Shown in the storage banner (e.g. IndexedDB unavailable).
     pub storage_error: Option<String>,
+}
+
+/// Light, dark, or whatever the device says.
+#[derive(Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// Settings added in Stage 4. Every field has a default, so a saved file
+/// from any build loads.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub theme: Theme,
+    /// Text size in percent.
+    pub text: u16,
+    pub max_steps: u32,
+    pub budget: usize,
+    pub instructions: String,
+    /// Models to move on to when the locked one fails, in order.
+    pub fallbacks: Vec<String>,
+    /// Empty = the model's own default.
+    pub effort: String,
+    pub temperature: Option<f64>,
+    pub auto_compact: bool,
+    pub reconnect: bool,
+    pub keep_awake: bool,
+    pub notify: bool,
+    pub wrap_code: bool,
+    /// Enter sends and Shift+Enter starts a new line.
+    pub enter_sends: bool,
+    /// Chat list shown beside the chat on wide screens.
+    pub sidebar: bool,
+    /// Models picked before, newest first.
+    pub recent_models: Vec<String>,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs {
+            theme: Theme::System,
+            text: 100,
+            max_steps: harness_core::agent_loop::DEFAULT_MAX_STEPS,
+            budget: harness_core::context::DEFAULT_BUDGET_TOKENS,
+            instructions: String::new(),
+            fallbacks: Vec::new(),
+            effort: String::new(),
+            temperature: None,
+            auto_compact: true,
+            reconnect: true,
+            keep_awake: true,
+            notify: false,
+            wrap_code: false,
+            enter_sends: false,
+            sidebar: true,
+            recent_models: Vec::new(),
+        }
+    }
 }
 
 pub async fn boot() -> Boot {
@@ -151,7 +230,7 @@ pub async fn boot() -> Boot {
                 for (k, v) in rows.iter().filter(|(k, _)| k.starts_with("s:")) {
                     match serde_json::from_str::<Session>(v) {
                         Ok(s) => {
-                            WRITTEN.with(|w| w.borrow_mut().insert(s.id.clone(), hash_of(v)));
+                            WRITTEN.with(|w| w.borrow_mut().insert(s.id.clone(), stamp(&s)));
                             stored.insert(s.id.clone(), s);
                         }
                         Err(_) => {
@@ -227,7 +306,7 @@ pub async fn boot() -> Boot {
             if matches && !text.is_empty() && !already {
                 let step = cp.get("step").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
                 session.append(
-                    EventKind::AssistantMessage { turn: open.turn.clone(), step, text: text.to_string(), tool_calls: Vec::new(), partial: true },
+                    EventKind::AssistantMessage { turn: open.turn.clone(), step, text: text.to_string(), tool_calls: Vec::new(), partial: true, reasoning: String::new() },
                     now,
                 );
             }
@@ -253,7 +332,18 @@ pub async fn boot() -> Boot {
         .unwrap_or_default();
     let tools_enabled = read_string(KEY_TOOLS).as_deref() != Some("off");
 
+    let prefs = match read_string(KEY_PREFS) {
+        Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+        // Someone who already uses Harness keeps the dark look they know; a
+        // new profile follows the device.
+        None if read_string(KEY_SETTINGS).is_some() || saved_model.is_some() => Prefs { theme: Theme::Dark, ..Default::default() },
+        None => Prefs::default(),
+    };
+
     Boot {
+        plan: read_string(KEY_PLAN).as_deref() == Some("on"),
+        prefs,
+        drafts: read_string(KEY_DRAFTS).and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default(),
         sessions,
         settings,
         model: resolution.model,
@@ -272,10 +362,12 @@ fn idb_delta(sessions: &[Session], force_all: bool) -> (Vec<(String, String)>, V
     WRITTEN.with(|w| {
         let mut w = w.borrow_mut();
         for s in sessions {
-            let Ok(raw) = serde_json::to_string(&idb_record(s)) else { continue };
-            let h = hash_of(&raw);
-            if force_all || w.get(&s.id) != Some(&h) {
-                w.insert(s.id.clone(), h);
+            let now = stamp(s);
+            if force_all || w.get(&s.id) != Some(&now) {
+                // `messages` is empty on a loaded session, so this is the
+                // event log without a mirror.
+                let Ok(raw) = serde_json::to_string(s) else { continue };
+                w.insert(s.id.clone(), now);
                 puts.push((idb::session_key(&s.id), raw));
             }
         }
@@ -287,12 +379,32 @@ fn idb_delta(sessions: &[Session], force_all: bool) -> (Vec<(String, String)>, V
     })
 }
 
+/// The whole localStorage list, reusing the JSON of chats that did not change.
+fn mirror_all(sessions: &[Session]) -> Result<String, String> {
+    MIRROR.with(|m| {
+        let mut m = m.borrow_mut();
+        m.retain(|id, _| sessions.iter().any(|s| s.id == *id));
+        let mut out = String::from("[");
+        for (i, s) in sessions.iter().enumerate() {
+            let now = stamp(s);
+            if m.get(&s.id).map(|c| c.0) != Some(now) {
+                m.insert(s.id.clone(), (now, mirror_json(s)?));
+            }
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&m[&s.id].1);
+        }
+        out.push(']');
+        Ok(out)
+    })
+}
+
 type IdbJob = (web_sys::IdbDatabase, Vec<(String, String)>, Vec<String>);
 
 /// Synchronous half of a save: the localStorage write (mirror, or the full
-/// Stage 3 shape when IndexedDB is unavailable) and the IndexedDB delta. It
-/// runs at the moment of the save, so a teardown right after still keeps the
-/// mirror, and save order is fixed before any await.
+/// Stage 3 shape when IndexedDB is unavailable) and the IndexedDB delta. Save
+/// order is fixed here, before any await.
 fn stage(sessions: &[Session], first_migration: bool) -> (Result<(), String>, Option<IdbJob>) {
     let Some(db) = idb::handle() else {
         let all: Vec<Session> = sessions.iter().map(|s| s.with_legacy_mirror()).collect();
@@ -305,10 +417,7 @@ fn stage(sessions: &[Session], first_migration: bool) -> (Result<(), String>, Op
     if first_migration {
         puts.push((idb::META_MIGRATED.to_string(), "1".to_string()));
     }
-    let mirror: Vec<Session> = sessions.iter().map(mirror_only).collect();
-    let res = serde_json::to_string(&mirror)
-        .map_err(|_| "Could not serialize sessions.".to_string())
-        .and_then(|raw| write_string(KEY_SESSIONS, &raw));
+    let res = mirror_all(sessions).and_then(|raw| write_string(KEY_SESSIONS, &raw));
     (res, Some((db, puts, deletes)))
 }
 
@@ -316,7 +425,7 @@ fn stage(sessions: &[Session], first_migration: bool) -> (Result<(), String>, Op
 async fn commit(job: Option<IdbJob>) -> Result<(), String> {
     let Some((db, puts, deletes)) = job else { return Ok(()) };
     if let Err(err) = idb::write(&db, &puts, &deletes).await {
-        // Forget the hashes so the next save retries these sessions.
+        // Forget the stamps so the next save retries these sessions.
         WRITTEN.with(|w| {
             let mut w = w.borrow_mut();
             for (k, _) in &puts {
@@ -337,22 +446,71 @@ async fn persist(sessions: &[Session], first_migration: bool) -> Result<(), Stri
 }
 
 /// Persist sessions; failures surface through the app's storage banner.
+///
+/// While a turn is running, saves made in the same moment are folded into one
+/// (an agent step appends several events back to back). `flush` runs at once
+/// when the page is being hidden or closed, so nothing waits for a tick that
+/// never comes.
 pub fn save_sessions(ctx: &AppCtx) {
-    let sessions = ctx.sessions.get_untracked();
-    let (local, job) = stage(&sessions, false);
+    if !ctx.busy_untracked() || idb::handle().is_none() {
+        write_now(ctx);
+    } else if !QUEUED.replace(true) {
+        let ctx = *ctx;
+        wasm_bindgen_futures::spawn_local(async move {
+            crate::kit::sleep(0).await;
+            flush(&ctx);
+        });
+    }
+}
+
+/// Write a queued save right away.
+pub fn flush(ctx: &AppCtx) {
+    if QUEUED.replace(false) {
+        write_now(ctx);
+    }
+}
+
+fn write_now(ctx: &AppCtx) {
+    QUEUED.set(false);
+    let (local, job) = ctx.sessions.with_untracked(|sessions| stage(sessions, false));
     let ctx = *ctx;
     let fallback = job.is_none();
     wasm_bindgen_futures::spawn_local(async move {
         match commit(job).await.and(local) {
             Ok(()) => {
                 // Keep the "IndexedDB unavailable" notice up in fallback mode.
-                if !fallback || ctx.storage_error.get_untracked().as_deref().is_some_and(|e| e.starts_with("Storage is full")) {
+                let shown = ctx.storage_error.with_untracked(|e| e.as_deref().map(|e| e.starts_with("Storage is full")));
+                if shown.is_some_and(|full| !fallback || full) {
                     ctx.storage_error.set(None);
                 }
             }
             Err(err) => ctx.storage_error.set(Some(err)),
         }
     });
+}
+
+pub fn save_prefs(prefs: &Prefs, ctx: &AppCtx) {
+    let raw = serde_json::to_string(prefs).unwrap_or_default();
+    if let Err(err) = write_string(KEY_PREFS, &raw) {
+        ctx.storage_error.set(Some(err));
+    }
+}
+
+pub fn save_plan(on: bool) {
+    let _ = write_string(KEY_PLAN, if on { "on" } else { "off" });
+}
+
+/// Best effort: an unsent draft is nice to have, never worth a warning.
+pub fn save_drafts(drafts: &HashMap<String, String>) {
+    let _ = match serde_json::to_string(drafts) {
+        Ok(raw) if !drafts.is_empty() => write_string(KEY_DRAFTS, &raw),
+        _ => {
+            if let Some(s) = local_storage() {
+                let _ = s.remove_item(KEY_DRAFTS);
+            }
+            Ok(())
+        }
+    };
 }
 
 /// Local storage footprint (chars) of everything Harness keeps there.

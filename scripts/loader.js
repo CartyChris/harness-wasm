@@ -33,6 +33,10 @@
   }
 
   function decodeBase64(text) {
+    // Built into newer browsers and several times faster than the loop.
+    if (typeof Uint8Array.fromBase64 === 'function') {
+      return Uint8Array.fromBase64(text);
+    }
     if (typeof atob !== 'function') {
       throw new Error('This browser has no atob; it cannot boot Harness.');
     }

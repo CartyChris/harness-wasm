@@ -1,157 +1,322 @@
 //! Composer: a Claude-style card — textarea on top, a chip row below.
 //! Chips: approval mode (codex), context budget (aider), event log
-//! (deepseek), Pause / Resume (goose). Send becomes Stop while a turn runs.
+//! (deepseek), Pause / Resume (goose). Send becomes Stop while a turn runs;
+//! what is typed meanwhile waits in a queue the running turn reads.
 //! ≥16px input, ≥44px targets, safe-area bottom.
 
 use crate::agent;
-use crate::state::{current_session, AppCtx, Phase};
+use crate::js;
+use crate::kit;
+use crate::state::{keep_draft, show_toast, AppCtx, FilesTab, Phase};
 use crate::storage;
-use harness_core::context::{assemble, DEFAULT_BUDGET_TOKENS};
-use harness_core::events::open_turn;
+use crate::ui::actions::{self, set_plan};
+use crate::ui::files_sheet::add_files;
+use crate::ui::parts::{plural, short_tokens};
+use crate::ui::timeline::plan_list;
+use harness_core::commands::{self, CommandSpec};
+use harness_core::events::TranscriptItem;
 use harness_core::permissions::ApprovalMode;
-use harness_core::workspace::Workspace;
+use harness_core::tools::PlanStatus;
 use leptos::ev::KeyboardEvent;
 use leptos::prelude::*;
+use std::sync::Arc;
 use wasm_bindgen::JsCast;
 
-pub fn short_tokens(n: usize) -> String {
-    if n >= 1000 {
-        format!("{:.1}k", n as f64 / 1000.0)
-    } else {
-        n.to_string()
-    }
-}
+const MAX_PICTURES: usize = 4;
+/// Long edge of an attached picture, in pixels. Keeps it legible for the
+/// model and small enough for the proxy and the saved chat.
+const PICTURE_SIDE: u32 = 1024;
 
 fn autosize(el: &web_sys::HtmlElement) {
     let style = el.style();
     let _ = style.set_property("height", "auto");
-    let h = el.scroll_height().clamp(24, 168);
+    let h = el.scroll_height().clamp(24, 240);
     let _ = style.set_property("height", &format!("{h}px"));
+}
+
+/// Pictures go with the message, other files into the workspace.
+fn attach(ctx: AppCtx, files: Vec<web_sys::File>) {
+    let (pictures, rest): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| f.type_().starts_with("image/") && f.type_() != "image/svg+xml");
+    if !rest.is_empty() {
+        add_files(ctx, rest);
+    }
+    if pictures.is_empty() {
+        return;
+    }
+    wasm_bindgen_futures::spawn_local(async move {
+        for f in pictures {
+            if ctx.pictures.with_untracked(Vec::len) >= MAX_PICTURES {
+                show_toast(&ctx, &format!("{MAX_PICTURES} pictures at most"));
+                break;
+            }
+            match kit::shrink_image(&f, PICTURE_SIDE, 0.82).await {
+                Ok(url) => ctx.pictures.update(|p| p.push(Arc::from(url))),
+                Err(why) => show_toast(&ctx, &why),
+            }
+        }
+    });
 }
 
 #[component]
 pub fn Composer(ctx: AppCtx) -> impl IntoView {
     let draft = ctx.draft;
-    let busy = move || ctx.live.with(|l| l.is_some());
-    let streaming = move || ctx.live.with(|l| l.as_ref().is_some_and(|l| l.phase == Phase::Streaming));
-    let can_send = move || !busy() && !draft.get().trim().is_empty();
-    let paused_open = Memo::new(move |_| !busy() && open_turn(&current_session(&ctx).events).is_some_and(|o| o.paused));
-    let event_count = Memo::new(move |_| current_session(&ctx).events.len());
-    let tokens = Memo::new(move |_| {
-        let session = current_session(&ctx);
-        let ws = Workspace::derive(&session.events);
-        assemble(&session.events, &ws, DEFAULT_BUDGET_TOKENS).est_tokens
-    });
+    let busy = Memo::new(move |_| ctx.busy());
+    let streaming = Memo::new(move |_| ctx.live.with(|l| l.as_ref().is_some_and(|l| l.phase == Phase::Streaming)));
+    let has_text = Memo::new(move |_| draft.with(|d| !d.trim().is_empty()) || ctx.pictures.with(|p| !p.is_empty()));
+    let paused_open = Memo::new(move |_| !busy.get() && ctx.facts.with(|f| f.paused));
+    let event_count = Memo::new(move |_| ctx.facts.with(|f| f.events));
+    let tokens = Memo::new(move |_| ctx.facts.with(|f| f.tokens));
+    let budget = Memo::new(move |_| ctx.prefs.with(|p| p.budget));
     // Visible meaning on the chips ("125 tok", "0 events"); aria-label stays
     // the stable name and title spells it out. Amber near the budget.
-    let near_budget = Memo::new(move |_| tokens.get() * 10 >= DEFAULT_BUDGET_TOKENS * 8);
+    let near_budget = Memo::new(move |_| tokens.get() * 10 >= budget.get() * 8);
     let input_ref = NodeRef::<leptos::html::Textarea>::new();
 
-    let do_send = move || {
+    // The box follows its text, also when a draft or an edit is put in it.
+    Effect::new(move |_| {
+        draft.track();
+        if let Some(el) = input_ref.get() {
+            autosize(el.unchecked_ref());
+        }
+    });
+
+    // `/` menu.
+    let slash = Memo::new(move |_| draft.with(|d| commands::typing(d).map(str::to_string)));
+    let hidden = RwSignal::new(false);
+    let at = RwSignal::new(0usize);
+    let found = Signal::derive(move || match slash.get() {
+        Some(q) if !hidden.get() => commands::matching(&q),
+        _ => Vec::new(),
+    });
+    let pick = move |c: &'static CommandSpec| {
+        draft.set(String::new());
+        at.set(0);
+        actions::run(&ctx, c.id, "");
+    };
+
+    // Send, or queue while a turn runs.
+    let submit = move || {
         let text = draft.get_untracked();
-        if ctx.live.get_untracked().is_some() {
-            agent::cancel(&ctx);
-        } else if !text.trim().is_empty() {
+        if text.trim().is_empty() && ctx.pictures.with_untracked(Vec::is_empty) {
+            return;
+        }
+        if let Some((command, args)) = commands::parse(&text) {
             draft.set(String::new());
-            if let Some(el) = input_ref.get_untracked() {
-                let el: &web_sys::HtmlElement = el.unchecked_ref();
-                let _ = el.style().remove_property("height");
-            }
-            agent::send(&ctx, text);
+            actions::run(&ctx, command, args);
+            return;
+        }
+        if busy.get_untracked() && text.trim().is_empty() {
+            return; // pictures wait for the next turn
+        }
+        draft.set(String::new());
+        agent::send(&ctx, text);
+        keep_draft(&ctx);
+    };
+    let edit_last = move || {
+        let last = ctx.transcript.with_untracked(|t| {
+            t.iter().rev().find_map(|i| match &**i {
+                TranscriptItem::User { seq, .. } => Some(*seq),
+                _ => None,
+            })
+        });
+        if let Some(seq) = last {
+            agent::edit_message(&ctx, seq);
         }
     };
     let on_keydown = move |event: KeyboardEvent| {
-        // Cmd/Ctrl+Enter sends on hardware keyboards; plain Enter is a
-        // newline on mobile keyboards.
-        if event.key() == "Enter" && (event.meta_key() || event.ctrl_key()) {
+        let key = event.key();
+        let menu = found.with_untracked(Vec::len);
+        if menu > 0 {
+            match key.as_str() {
+                "ArrowDown" => at.update(|i| *i = (*i + 1) % menu),
+                "ArrowUp" => at.update(|i| *i = (*i + menu - 1) % menu),
+                "Enter" | "Tab" => {
+                    let c = found.with_untracked(|f| f.get(at.get_untracked()).copied());
+                    if let Some(c) = c {
+                        pick(c);
+                    }
+                }
+                "Escape" => hidden.set(true),
+                _ => return,
+            }
             event.prevent_default();
-            do_send();
+            event.stop_propagation();
+            js::show_active(".slash .is-active");
+            return;
+        }
+        // Cmd/Ctrl+Enter sends on hardware keyboards; plain Enter is a
+        // newline on mobile keyboards (and everywhere, unless the user chose
+        // otherwise). Never while an input method is still composing.
+        let plain = ctx.prefs.with_untracked(|p| p.enter_sends) && !event.shift_key();
+        if key == "Enter" && !event.is_composing() && (event.meta_key() || event.ctrl_key() || plain) {
+            event.prevent_default();
+            submit();
+        } else if key == "ArrowUp" && draft.with_untracked(String::is_empty) && ctx.editing.get_untracked().is_none() && !busy.get_untracked() {
+            event.prevent_default();
+            edit_last();
         }
     };
     let on_input = move |_| {
-        if let Some(el) = input_ref.get_untracked() {
-            autosize(el.unchecked_ref());
+        at.set(0);
+        hidden.set(false);
+    };
+    let on_paste = move |ev: web_sys::ClipboardEvent| {
+        let files = kit::files_of(&ev);
+        if !files.is_empty() {
+            ev.prevent_default();
+            attach(ctx, files);
         }
     };
 
-    let mode_label = move || ctx.mode.get().label();
-    let mode_class = move || format!("chip mode-chip mode-{}", ctx.mode.get().as_str());
-
-    let menu = move || {
-        ctx.mode_menu_open.get().then(|| {
-            let options: Vec<AnyView> = ApprovalMode::ALL
-                .iter()
-                .map(|&m| {
+    let slash_menu = move || {
+        let all = found.get();
+        (!all.is_empty()).then(|| {
+            let rows = all
+                .into_iter()
+                .enumerate()
+                .map(|(i, c)| {
                     view! {
-                        <button
-                            class="menu-item"
-                            class:is-active=move || ctx.mode.get() == m
-                            role="menuitemradio"
-                            aria-checked=move || (ctx.mode.get() == m).to_string()
-                            on:click=move |_| {
-                                ctx.mode.set(m);
-                                storage::save_mode(m, &ctx);
-                                ctx.mode_menu_open.set(false);
-                            }
-                        >
-                            <span class=format!("menu-dot mode-{}", m.as_str()) aria-hidden="true"></span>
-                            <span class="menu-text">
-                                <span class="menu-title">{m.label()}</span>
-                                <span class="menu-sub">{m.blurb()}</span>
-                            </span>
+                        <button class="menu-item" id=format!("slash-{i}") role="option" tabindex="-1" class:is-active=move || at.get() == i
+                            aria-selected=move || (at.get() == i).to_string()
+                            on:mousedown=|e| e.prevent_default()
+                            on:click=move |_| pick(c)>
+                            <code class="slash-name">{format!("/{}", c.name)}</code>
+                            <span class="menu-text"><span class="menu-title">{c.title}</span><span class="menu-sub">{c.about}</span></span>
                         </button>
                     }
-                    .into_any()
                 })
-                .collect();
+                .collect_view();
+            view! { <div class="menu slash" role="listbox" id="slash" aria-label="Commands">{rows}</div> }
+        })
+    };
+
+    let mode_menu = move || ctx.mode_menu_open.get().then(|| view! { <ModeMenu ctx=ctx /> });
+    let mode_class = move || format!("chip mode-chip mode-{}", ctx.mode.get().as_str());
+
+    let plan_strip = move || {
+        let items = ctx.facts.with(|f| f.plan.clone())?;
+        let done = items.iter().filter(|i| i.status == PlanStatus::Done).count();
+        if done == items.len() && !busy.get() {
+            return None;
+        }
+        let now = items.iter().find(|i| i.status == PlanStatus::Doing).or(items.iter().find(|i| i.status == PlanStatus::Todo));
+        let label = now.map(|i| i.text.clone()).unwrap_or_else(|| "All steps done".into());
+        Some(view! {
+            <details class="plan-strip">
+                <summary><span class="plan-count">{format!("{done} of {}", items.len())}</span><span class="plan-now">{label}</span></summary>
+                <ul class="plan-items">{plan_list(&items)}</ul>
+            </details>
+        })
+    };
+    let queue = move || {
+        let id = ctx.current_id.get();
+        let mine: Vec<(usize, String)> = ctx.queue.with(|q| q.iter().enumerate().filter(|(_, (s, _))| *s == id).map(|(i, (_, t))| (i, t.clone())).collect());
+        (!mine.is_empty()).then(|| {
+            let rows = mine
+                .into_iter()
+                .map(|(i, text)| {
+                    view! {
+                        <div class="queued">
+                            <span class="queued-text">{text}</span>
+                            <button class="mini-btn" aria-label="Remove waiting message" on:click=move |_| ctx.queue.update(|q| { if i < q.len() { q.remove(i); } })>
+                                <span class="icon-close" aria-hidden="true"></span>
+                            </button>
+                        </div>
+                    }
+                })
+                .collect_view();
+            view! { <div class="queue" role="status"><div class="queue-head">"Read before the next step"</div>{rows}</div> }
+        })
+    };
+    let pictures = move || {
+        let all = ctx.pictures.get();
+        (!all.is_empty()).then(|| {
+            let thumbs = all
+                .into_iter()
+                .enumerate()
+                .map(|(i, src)| {
+                    view! {
+                        <span class="thumb">
+                            <img src=src.to_string() alt=format!("Picture {}", i + 1) />
+                            <button aria-label=format!("Remove picture {}", i + 1) on:click=move |_| ctx.pictures.update(|p| { if i < p.len() { p.remove(i); } })>
+                                <span class="icon-close" aria-hidden="true"></span>
+                            </button>
+                        </span>
+                    }
+                })
+                .collect_view();
+            view! { <div class="thumbs">{thumbs}</div> }
+        })
+    };
+    let editing_bar = move || {
+        ctx.editing.get().map(|seq| {
+            let later = ctx.transcript.with(|t| t.iter().filter(|i| i.seq() > seq).count());
             view! {
-                <div class="menu-layer">
-                    <button class="menu-scrim" aria-label="Close approval menu" on:click=move |_| ctx.mode_menu_open.set(false)></button>
-                    <div class="menu" role="menu" aria-label="Approval mode">
-                        <div class="menu-head">"Approval mode"</div>
-                        {options}
-                    </div>
+                <div class="edit-bar">
+                    <span>{if later > 0 { format!("Editing. Sending sets aside {} after it, files included.", plural(later, "item")) } else { "Editing your message.".to_string() }}</span>
+                    <button class="mini-btn" on:click=move |_| { ctx.editing.set(None); ctx.pictures.set(Vec::new()); draft.set(String::new()); }>"Cancel"</button>
                 </div>
             }
         })
     };
 
+    let dragging = RwSignal::new(false);
     view! {
-        <div class="composer-zone">
+        <div class="composer-zone"
+            on:dragover=move |e| { e.prevent_default(); dragging.set(true); }
+            on:dragleave=move |_| dragging.set(false)
+            on:drop=move |e| { e.prevent_default(); dragging.set(false); attach(ctx, kit::files_of(&e)); }>
             <Show when=move || !ctx.pinned.get() && !ctx.transcript.with(|t| t.is_empty())>
                 <button
                     class="jump-btn"
                     aria-label="Jump to latest"
                     on:click=move |_| {
                         ctx.pinned.set(true);
-                        crate::js::scroll_thread_to_bottom();
+                        js::scroll_thread_to_bottom();
                     }
                 >
                     <span class="jump-glyph" aria-hidden="true"></span>
                 </button>
             </Show>
-            {menu}
-            <div class="composer-card" class:is-busy=busy>
+            {mode_menu}
+            {slash_menu}
+            {plan_strip}
+            {queue}
+            <div class="composer-card" class:is-busy=busy class:is-drop=move || dragging.get()>
+                {editing_bar}
+                {pictures}
                 <textarea
                     class="composer-input"
                     node_ref=input_ref
                     prop:rows="1"
-                    prop:placeholder="Message Harness…"
+                    prop:placeholder=move || if busy.get() { "Add something for the next step…" } else if ctx.plan_mode.get() { "What should it plan?" } else { "Message Harness…" }
+                    enterkeyhint=move || if ctx.prefs.with(|p| p.enter_sends) { "send" } else { "enter" }
                     bind:value=draft
                     on:keydown=on_keydown
                     on:input=on_input
+                    on:paste=on_paste
+                    on:blur=move |_| keep_draft(&ctx)
                     aria-label="Message"
+                    aria-controls="slash"
+                    aria-activedescendant=move || (!found.with(Vec::is_empty)).then(|| format!("slash-{}", at.get()))
                 ></textarea>
                 <div class="composer-row">
-                    <button class=mode_class aria-label="Approval mode" aria-haspopup="menu" on:click=move |_| ctx.mode_menu_open.update(|v| *v = !*v)>
+                    <label class="chip add-chip" title="Add pictures or files">
+                        <span class="icon-plus" aria-hidden="true"></span>
+                        <input class="visually-hidden attach-input" type="file" multiple aria-label="Add pictures or files" on:change=move |ev| {
+                            attach(ctx, kit::files_of(&ev));
+                            js::clear_input(&ev);
+                        } />
+                    </label>
+                    <button class=mode_class aria-label="Approval mode" aria-haspopup="menu" aria-expanded=move || ctx.mode_menu_open.get().to_string() on:click=move |_| ctx.mode_menu_open.update(|v| *v = !*v)>
                         <span class="chip-icon shield" aria-hidden="true"></span>
-                        <span>{mode_label}</span>
+                        <span>{move || ctx.mode.get().label()}{move || ctx.plan_mode.get().then_some(" · Plan")}</span>
                     </button>
                     <button
                         class="chip ctx-chip"
                         class:is-near=near_budget
                         aria-label="Context"
-                        title=move || format!("Context: about {} tokens of a {} budget", tokens.get(), short_tokens(DEFAULT_BUDGET_TOKENS))
+                        title=move || format!("Context: about {} tokens of a {} budget", tokens.get(), short_tokens(budget.get()))
                         on:click=move |_| ctx.context_open.set(true)
                     >
                         <span class="chip-icon ctx" aria-hidden="true"></span>
@@ -166,8 +331,14 @@ pub fn Composer(ctx: AppCtx) -> impl IntoView {
                         <span class="chip-icon log" aria-hidden="true"></span>
                         <span>{move || event_count.get().to_string()}<span class="chip-unit">{move || if event_count.get() == 1 { " event" } else { " events" }}</span></span>
                     </button>
+                    <Show when=move || ctx.facts.with(|f| f.files > 0)>
+                        <button class="chip files-chip" aria-label="Workspace files" title="Workspace files and changes" on:click=move |_| ctx.files_open.set(Some(FilesTab::Files))>
+                            <span class="chip-icon file" aria-hidden="true"></span>
+                            <span>{move || ctx.facts.with(|f| f.files)}<span class="chip-unit">{move || if ctx.facts.with(|f| f.files) == 1 { " file" } else { " files" }}</span></span>
+                        </button>
+                    </Show>
                     <span class="composer-spacer"></span>
-                    <Show when=streaming>
+                    <Show when=move || streaming.get()>
                         <button class="chip pause-chip" aria-label="Pause" on:click=move |_| agent::pause(&ctx)>
                             <span class="pause-glyph" aria-hidden="true"></span>
                             <span>"Pause"</span>
@@ -179,22 +350,78 @@ pub fn Composer(ctx: AppCtx) -> impl IntoView {
                             <span>"Resume"</span>
                         </button>
                     </Show>
+                    <Show when=move || busy.get() && draft.with(|d| !d.trim().is_empty())>
+                        <button class="send-btn queue-btn" aria-label="Send for the next step" on:click=move |_| submit()>
+                            <span class="send-glyph" aria-hidden="true"></span>
+                        </button>
+                    </Show>
                     <button
                         class="send-btn"
                         class:is-stop=busy
-                        disabled=move || !busy() && !can_send()
-                        on:click=move |_| do_send()
-                        aria-label=move || if busy() { "Stop" } else { "Send" }
+                        disabled=move || !busy.get() && !has_text.get()
+                        on:click=move |_| if busy.get_untracked() { agent::cancel(&ctx) } else { submit() }
+                        aria-label=move || if busy.get() { "Stop" } else { "Send" }
                     >
                         <span class="send-glyph" class:is-stop=busy aria-hidden="true"></span>
                     </button>
                 </div>
             </div>
-            <div class="composer-foot"><span class="kbd-hint">"⌘⏎ send · "</span>{move || match ctx.mode.get() {
-                ApprovalMode::ReadOnly => "Read-only: every write is blocked",
-                ApprovalMode::Ask => "Ask: writes wait for your approval",
-                ApprovalMode::Auto => "Auto: writes run without asking",
+            <div class="composer-foot"><span class="kbd-hint">{move || if ctx.prefs.with(|p| p.enter_sends) { "⏎ send · ".to_string() } else { format!("{}⏎ send · ", kit::mod_key()) }}</span>{move || if ctx.plan_mode.get() {
+                "Plan first: nothing changes until you approve the plan"
+            } else {
+                match ctx.mode.get() {
+                    ApprovalMode::ReadOnly => "Read-only: every write is blocked",
+                    ApprovalMode::Ask => "Ask: writes wait for your approval",
+                    ApprovalMode::Auto => "Auto: writes run without asking",
+                }
             }}</div>
+        </div>
+    }
+}
+
+#[component]
+fn ModeMenu(ctx: AppCtx) -> impl IntoView {
+    let close = move || ctx.mode_menu_open.set(false);
+    let options = ApprovalMode::ALL
+        .iter()
+        .map(|&m| {
+            view! {
+                <button
+                    class="menu-item"
+                    class:is-active=move || ctx.mode.get() == m
+                    role="menuitemradio"
+                    aria-checked=move || (ctx.mode.get() == m).to_string()
+                    on:click=move |_| {
+                        ctx.mode.set(m);
+                        storage::save_mode(m, &ctx);
+                        close();
+                    }
+                >
+                    <span class=format!("menu-dot mode-{}", m.as_str()) aria-hidden="true"></span>
+                    <span class="menu-text">
+                        <span class="menu-title">{m.label()}</span>
+                        <span class="menu-sub">{m.blurb()}</span>
+                    </span>
+                </button>
+            }
+        })
+        .collect_view();
+    view! {
+        <div class="menu-layer">
+            <button class="menu-scrim" tabindex="-1" aria-label="Close approval menu" on:click=move |_| close()></button>
+            <div class="menu" role="menu" aria-label="Approval mode">
+                <div class="menu-head">"Approval mode"</div>
+                {options}
+                <div class="menu-line"></div>
+                <button class="menu-item plan-toggle" role="menuitemcheckbox" aria-checked=move || ctx.plan_mode.get().to_string()
+                    on:click=move |_| { set_plan(&ctx, !ctx.plan_mode.get_untracked()); close(); }>
+                    <span class="tick" class:is-done=move || ctx.plan_mode.get() aria-hidden="true"></span>
+                    <span class="menu-text">
+                        <span class="menu-title">"Plan first"</span>
+                        <span class="menu-sub">"Look around, then propose a plan. Nothing changes until you approve it."</span>
+                    </span>
+                </button>
+            </div>
         </div>
     }
 }
