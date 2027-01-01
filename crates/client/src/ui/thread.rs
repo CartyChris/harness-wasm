@@ -43,6 +43,7 @@ pub fn Thread(ctx: AppCtx) -> impl IntoView {
         ctx.transcript.with(|t| t.iter().skip(skip).map(|i| (chat.clone(), i.seq())).collect::<Vec<_>>())
     });
     let empty = move || ctx.transcript.with(|t| t.is_empty()) && !ctx.busy();
+    let unanswered = move || !ctx.busy() && ctx.transcript.with(|t| matches!(t.last().map(|i| &**i), Some(TranscriptItem::User { .. })));
     let on_scroll = move |_| {
         let pinned = js::thread_distance_from_bottom() < 96;
         if ctx.pinned.get_untracked() != pinned {
@@ -76,8 +77,11 @@ pub fn Thread(ctx: AppCtx) -> impl IntoView {
                     <ItemView ctx=ctx seq=key.1 />
                 </For>
                 // Summing up happens before its turn exists.
-                {move || ctx.live.with(|l| l.as_ref().is_some_and(|l| l.phase == Phase::Compacting)).then(|| view! {
+                {move || ctx.live.with(|l| l.as_ref().is_some_and(|l| l.phase == Phase::Compacting && ctx.current_id.with(|c| *c == l.session_id))).then(|| view! {
                     <div class="live-status" role="status">{typing()}<span class="live-label">"Summing up older messages…"</span></div>
+                })}
+                {move || unanswered().then(|| view! {
+                    <button class="mini-btn answer-btn" on:click=move |_| agent::answer_last(&ctx)>"Get a reply"</button>
                 })}
             </div>
             <Show when=empty>
@@ -401,6 +405,11 @@ fn turn_view(ctx: AppCtx, seq: u64, item: Item) -> AnyView {
         js::copy_text(ctx, text);
     };
     let retry_btn = move || can_retry.get().then(|| view! { <button class="mini-btn retry-btn" on:click=move |_| agent::retry(&ctx)>"↻ Retry"</button> });
+    let keep_going = move || {
+        (is_last.get() && !ctx.busy()).then(|| view! {
+            <button class="mini-btn continue-btn" on:click=move |_| agent::send(&ctx, "Keep going.".to_string())>"Keep going"</button>
+        })
+    };
     let actions = move || {
         view! {
             <div class="turn-actions">
@@ -468,6 +477,7 @@ fn turn_view(ctx: AppCtx, seq: u64, item: Item) -> AnyView {
                 <div class="turn-foot">
                     <div class="turn-status is-warn">{reason}</div>
                     {retry_btn}
+                    {keep_going}
                     {actions()}
                 </div>
             }
@@ -482,9 +492,7 @@ fn turn_view(ctx: AppCtx, seq: u64, item: Item) -> AnyView {
             TurnStatus::StepLimit => view! {
                 <div class="turn-foot">
                     <div class="turn-status is-warn">"Stopped at the step limit. Send a message to keep going."</div>
-                    {move || (is_last.get() && !ctx.busy()).then(|| view! {
-                        <button class="mini-btn continue-btn" on:click=move |_| agent::send(&ctx, "Keep going.".to_string())>"Keep going"</button>
-                    })}
+                    {keep_going}
                     {actions()}
                     {meta_view}
                 </div>

@@ -157,6 +157,8 @@ pub struct Prefs {
     pub text: u16,
     pub max_steps: u32,
     pub budget: usize,
+    /// Stop a reply once it has cost this much, in US dollars.
+    pub turn_usd: Option<f64>,
     pub instructions: String,
     /// Models to move on to when the locked one fails, in order.
     pub fallbacks: Vec<String>,
@@ -183,6 +185,7 @@ impl Default for Prefs {
             text: 100,
             max_steps: harness_core::agent_loop::DEFAULT_MAX_STEPS,
             budget: harness_core::context::DEFAULT_BUDGET_TOKENS,
+            turn_usd: None,
             instructions: String::new(),
             fallbacks: Vec::new(),
             effort: String::new(),

@@ -44,6 +44,11 @@ fn attach(ctx: AppCtx, files: Vec<web_sys::File>) {
     if pictures.is_empty() {
         return;
     }
+    let model = ctx.model.get_untracked();
+    let blind = ctx.models.with_untracked(|m| m.as_ref().is_some_and(|m| m.iter().any(|m| m.id == model && !m.vision)));
+    if blind {
+        show_toast(&ctx, &format!("{} may not see pictures", crate::ui::parts::short_model(&model)));
+    }
     wasm_bindgen_futures::spawn_local(async move {
         for f in pictures {
             if ctx.pictures.with_untracked(Vec::len) >= MAX_PICTURES {

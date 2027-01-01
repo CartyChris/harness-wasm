@@ -908,6 +908,7 @@ kbd { white-space: nowrap; font-family: inherit; font-size: 12px; color: var(--t
 .wrap-code .dl { white-space: pre-wrap; min-width: 0; overflow-wrap: anywhere; }
 
 /* thread */
+.answer-btn { align-self: flex-start; color: var(--accent); padding: 0 16px; }
 .earlier-btn { align-self: center; padding: 0 16px; border-radius: 22px; color: var(--text-dim); }
 .empty-tip { margin: 18px 0 0; font-size: 13px; color: var(--text-faint); }
 .msg, .note { scroll-margin-top: 12px; }

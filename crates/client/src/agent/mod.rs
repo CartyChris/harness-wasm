@@ -47,6 +47,11 @@ pub fn send(ctx: &AppCtx, text: String) {
         ctx.editing.set(None);
         append_event(ctx, &session_id, EventKind::Rewind { to_seq: seq });
     }
+    send_in(ctx, session_id, text, images);
+}
+
+/// Add a user message to one chat, open or not, and answer it.
+fn send_in(ctx: &AppCtx, session_id: String, text: String, images: Vec<Arc<str>>) {
     // A paused turn the user moved on from is closed, not silently resumed.
     if let Some(open) = with_events(ctx, &session_id, open_turn) {
         append_event(ctx, &session_id, EventKind::TurnEnd { turn: open.turn, outcome: Outcome::Cancelled });
@@ -62,6 +67,14 @@ pub fn send(ctx: &AppCtx, text: String) {
     });
     append_event(ctx, &session_id, EventKind::UserMessage { id: storage::uid("m"), text, images });
     start_turn(ctx, &session_id, None);
+}
+
+/// Answer the last message when it never got a turn (the page was closed or
+/// the user pressed Stop while older messages were being summed up).
+pub fn answer_last(ctx: &AppCtx) {
+    if !ctx.busy_untracked() {
+        start_turn(ctx, &ctx.current_id.get_untracked(), None);
+    }
 }
 
 fn start_turn(ctx: &AppCtx, session_id: &str, retry_of: Option<String>) {
@@ -423,6 +436,18 @@ fn plan_turn(events: &[Event], turn: &str) -> bool {
     events.iter().any(|e| matches!(&e.kind, EventKind::TurnStart { turn: t, plan: true, .. } if t == turn))
 }
 
+/// US dollars this turn has cost so far, as far as the model said.
+fn turn_cost(ctx: &AppCtx, session_id: &str, turn: &str) -> f64 {
+    with_events(ctx, session_id, |e| {
+        e.iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::Usage { turn: t, usage, .. } if t == turn => Some(usage.cost),
+                _ => None,
+            })
+            .sum()
+    })
+}
+
 async fn drive(ctx: &AppCtx, session_id: &str, turn: &str) {
     let cfg = LoopConfig { max_steps: ctx.prefs.with_untracked(|p| p.max_steps).max(1) };
     let plan = with_events(ctx, session_id, |e| plan_turn(e, turn));
@@ -431,6 +456,14 @@ async fn drive(ctx: &AppCtx, session_id: &str, turn: &str) {
     for _ in 0..cfg.max_steps as usize * 24 + 64 {
         match with_events(ctx, session_id, |e| Next(next_action(e, turn, &cfg))).0 {
             NextAction::CallModel { step, continuing } => {
+                let (spent, limit) = (turn_cost(ctx, session_id, turn), ctx.prefs.with_untracked(|p| p.turn_usd));
+                if let Some(limit) = limit.filter(|l| spent >= *l) {
+                    let reason = format!("Stopped: this reply reached your ${limit} limit (${spent:.2} so far).");
+                    append_event(ctx, session_id, EventKind::TurnEnd { turn: turn.to_string(), outcome: Outcome::Interrupted { reason } });
+                    finish(ctx);
+                    tell(ctx, "Reached your spending limit");
+                    return;
+                }
                 if !continuing {
                     take_queue(ctx, session_id, |text| {
                         append_event(ctx, session_id, EventKind::Steer { turn: turn.to_string(), id: storage::uid("m"), text });
@@ -491,8 +524,8 @@ async fn drive(ctx: &AppCtx, session_id: &str, turn: &str) {
                 take_queue(ctx, session_id, |text| late.push(text));
                 if late.is_empty() {
                     tell(ctx, "Done");
-                } else if ctx.current_id.get_untracked() == session_id {
-                    send(ctx, late.join("\n\n"));
+                } else {
+                    send_in(ctx, session_id.to_string(), late.join("\n\n"), Vec::new());
                 }
                 return;
             }

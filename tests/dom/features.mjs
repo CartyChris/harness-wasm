@@ -256,6 +256,43 @@ add('reconnect', async ({ open, mock }) => {
   await a.close();
 });
 
+add('limit', async ({ open, mock }) => {
+  const a = await open();
+  await a.click('.model-chip');
+  await a.click(a.byText('.seg-btn', '$0.25'));
+  await a.click('.sheet button[aria-label="Close"]');
+  mock.script = () => usage(call('list_files', {}), { prompt_tokens: 10, completion_tokens: 5, cost: 0.1 });
+  await a.send('loop');
+  await a.idle();
+  check('limit: a reply stops at the spending limit and offers to go on', mock.requests.length === 3 && /\$0\.25 limit \(\$0\.30 so far\)/.test(a.$('.turn-status').textContent) && !!a.$('.continue-btn'), a.$('.turn-status').textContent);
+  await a.close();
+});
+add('other chat', async ({ open, mock }) => {
+  const a = await open();
+  mock.script = (b) => say('Long answer to ' + lastUser(b) + ' ' + 'word '.repeat(60), 12);
+  await a.send('alpha');
+  await a.until('.live.has-text');
+  await a.fill('.composer-input', 'beta');
+  await a.click('.queue-btn');
+  await a.newChat();
+  await a.until(() => mock.requests.length === 2, 'queued message');
+  await a.until(() => !a.$('.topbar .is-live'), 'both turns');
+  await sleep(60);
+  const all = await a.events();
+  check('queue: a message waiting in another chat is answered there', all.some((s) => s.events.filter((e) => e.kind === 'user/message').map((e) => e.text).join() === 'alpha,beta' && s.events.at(-1).kind === 'turn/end'), JSON.stringify(all.map((s) => s.events.map((e) => e.kind + ':' + (e.text || '').slice(0, 10)))));
+  check('queue: and the open chat stays empty', a.$$('.msg').length === 0);
+  await a.close();
+});
+add('unanswered', async ({ open, mock }) => {
+  const a = await open();
+  mock.script = () => say('Here you go.');
+  check('unanswered: a message without a reply offers one', !!a.$('.answer-btn'));
+  await a.click('.answer-btn');
+  await a.idle();
+  check('unanswered: and gets it, sent once', a.$$('.msg-user').length === 1 && /Here you go/.test(a.$('.msg-assistant').textContent));
+  await a.close();
+}, { seed: { 'harness.sessions': JSON.stringify([{ id: 'u', title: 'U', updated_at: 1, messages: [], events: [{ seq: 1, at: 1, kind: 'user/message', id: 'm', text: 'anyone there?' }] }]) } });
+
 // ------------------------------------------------------------ long chats
 add('compact', async ({ open, mock }) => {
   const a = await open();

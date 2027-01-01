@@ -412,6 +412,10 @@ fn AgentSettings(ctx: AppCtx) -> impl IntoView {
             options=BUDGETS.map(|n| (n, format!("{}k", n / 1000))).to_vec()
             value=Signal::derive(move || ctx.prefs.with(|p| p.budget))
             set=Callback::new(move |v| ctx.set_prefs(|p| p.budget = v)) />
+        <Choice label="Spending limit per reply" hint="A long run stops here and waits for you. Works with models that report their cost."
+            options=vec![(None, "None".to_string()), (Some(25u32), "$0.25".to_string()), (Some(100), "$1".to_string()), (Some(500), "$5".to_string())]
+            value=Signal::derive(move || ctx.prefs.with(|p| p.turn_usd.map(|u| (u * 100.0).round() as u32)))
+            set=Callback::new(move |v: Option<u32>| ctx.set_prefs(|p| p.turn_usd = v.map(|c| f64::from(c) / 100.0))) />
         <Switch label="Sum up long chats" hint="When a chat outgrows its budget, older messages are summed up by the model instead of being left out. Costs one extra request."
             on=Signal::derive(move || ctx.prefs.with(|p| p.auto_compact)) set=Callback::new(move |v| ctx.set_prefs(|p| p.auto_compact = v)) />
         <Switch label="Pick up dropped replies" hint="When the connection drops mid-reply, continue it from where it stopped (twice per step at most)."
