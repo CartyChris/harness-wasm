@@ -55,8 +55,8 @@ pub fn add_files(ctx: AppCtx, files: Vec<web_sys::File>) {
 
 #[derive(Clone)]
 struct Editing {
-    path: RwSignal<String>,
-    text: RwSignal<String>,
+    path: String,
+    text: String,
     /// The file it started from; renaming moves it.
     from: Option<String>,
 }
@@ -96,7 +96,7 @@ fn workspace(ctx: &AppCtx) -> Workspace {
 #[component]
 fn FileList(ctx: AppCtx, editing: RwSignal<Option<Editing>>) -> impl IntoView {
     let start = move |path: String, text: String, from: Option<String>| {
-        editing.set(Some(Editing { path: RwSignal::new(path), text: RwSignal::new(text), from }))
+        editing.set(Some(Editing { path, text, from }))
     };
     let rows = move || {
         let ws = workspace(&ctx);
@@ -173,6 +173,7 @@ fn size(bytes: usize) -> String {
 fn Editor(ctx: AppCtx, e: Editing, editing: RwSignal<Option<Editing>>) -> impl IntoView {
     let problem = RwSignal::new(None::<String>);
     let Editing { path, text, from } = e;
+    let (path, text) = (RwSignal::new(path), RwSignal::new(text));
     let is_new = from.is_none();
     let save = move |_| {
         let Some(to) = clean_path(&path.get_untracked()) else {

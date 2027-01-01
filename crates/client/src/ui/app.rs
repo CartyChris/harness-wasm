@@ -202,12 +202,12 @@ pub fn App(boot: storage::Boot) -> impl IntoView {
                 <Composer ctx=ctx />
             </div>
             {move || if docked() { ctx.artifact.get().map(|artifact| view! { <ArtifactView ctx=ctx artifact docked=true /> }) } else { None }}
-            {move || ctx.toast.get().map(|t| view! {
-                <div class="toast" class:has-undo=t.undo.is_some() role="status" aria-live="polite">
+            {move || ctx.toast.get().map(|t| { let has_undo = t.undo.is_some(); view! {
+                <div class="toast" class:has-undo=has_undo role="status" aria-live="polite">
                     <span>{t.text}</span>
-                    {t.undo.map(|undo| view! { <button on:click=move |_| undo.run(())>"Undo"</button> })}
+                    {t.undo.map(|undo| view! { <button on:click=move |_| undo()>"Undo"</button> })}
                 </div>
-            })}
+            }})}
         </div>
 
         // Overlays unmount fully on close (DESIGN.md §7).

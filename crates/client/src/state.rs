@@ -172,7 +172,8 @@ pub struct AppCtx {
 #[derive(Clone)]
 pub struct Toast {
     pub text: String,
-    pub undo: Option<Callback<()>>,
+    /// Not a `Callback`: those end with the row that made them.
+    pub undo: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -434,7 +435,7 @@ pub fn show_toast(ctx: &AppCtx, msg: &str) {
 
 /// A toast that offers to take the step back; it stays longer.
 pub fn show_undo(ctx: &AppCtx, msg: &str, undo: impl Fn() + Send + Sync + 'static) {
-    toast_for(ctx, Toast { text: msg.to_string(), undo: Some(Callback::new(move |_| undo())) }, 7000);
+    toast_for(ctx, Toast { text: msg.to_string(), undo: Some(Arc::new(undo)) }, 7000);
 }
 
 fn toast_for(ctx: &AppCtx, toast: Toast, ms: i32) {

@@ -47,15 +47,15 @@ export const TIP_HTML = [
   '',
 ].join('\n');
 
-function chunk(delta, finish) {
+export function chunk(delta, finish) {
   return 'data: ' + JSON.stringify({ choices: [{ delta: delta, finish_reason: finish || null }] }) + '\n\n';
 }
 
-function words(text) {
+export function words(text) {
   return text.match(/\S+\s*|\s+/g) || [];
 }
 
-function toolCallFrames(id, name, argsObj, step) {
+export function toolCallFrames(id, name, argsObj, step) {
   const args = JSON.stringify(argsObj);
   const size = step || 60;
   const frames = [chunk({ tool_calls: [{ index: 0, id: id, type: 'function', function: { name: name, arguments: '' } }] })];
@@ -140,6 +140,10 @@ function scenario(body) {
 
 export function startMock(port, htmlPath) {
   const requests = [];
+  // A test can answer a request itself: `mock.script = (body, n) => plan`,
+  // where plan is { frames, delay, drop } (drop = cut the connection at the
+  // end), { status, json }, or nothing to use the scenarios above.
+  const mock = { requests: requests, script: null };
   const server = createServer(function (req, res) {
     const cors = {
       'Access-Control-Allow-Origin': '*',
@@ -159,7 +163,11 @@ export function startMock(port, htmlPath) {
     }
     if (req.url === '/api/models') {
       res.writeHead(200, Object.assign({ 'Content-Type': 'application/json' }, cors));
-      res.end(JSON.stringify({ data: [{ id: 'x-ai/grok-4.7' }, { id: 'anthropic/claude-sonnet-4.5' }, { id: 'openai/gpt-5' }] }));
+      res.end(JSON.stringify({ data: [
+        { id: 'x-ai/grok-4.7', name: 'Grok 4.7', context_length: 256000, pricing: { prompt: '0.000003', completion: '0.000015' }, supported_parameters: ['tools'] },
+        { id: 'anthropic/claude-sonnet-4.5', name: 'Claude Sonnet 4.5', context_length: 200000, pricing: { prompt: '0.000003', completion: '0.000015' }, supported_parameters: ['tools'], architecture: { input_modalities: ['text', 'image'] } },
+        { id: 'openai/gpt-5', name: 'GPT-5', context_length: 400000, pricing: { prompt: '0', completion: '0' }, supported_parameters: [] },
+      ] }));
       return;
     }
     if (req.url === '/api/chat' && req.method === 'POST') {
@@ -174,13 +182,19 @@ export function startMock(port, htmlPath) {
           res.end('{"error":"missing or wrong access token"}');
           return;
         }
-        const plan = scenario(body);
+        const plan = (mock.script && mock.script(body, requests.length)) || scenario(body);
+        if (plan.status) {
+          res.writeHead(plan.status, Object.assign({ 'Content-Type': 'application/json' }, cors));
+          res.end(JSON.stringify(plan.json));
+          return;
+        }
         res.writeHead(200, Object.assign({ 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' }, cors));
         let i = 0;
         let closed = false;
         res.on('close', function () { closed = true; });
         (function tick() {
           if (closed) return;
+          if (i >= plan.frames.length && plan.drop) { res.destroy(); return; }
           if (i >= plan.frames.length) { res.end('data: [DONE]\n\n'); return; }
           if (plan.delay < 0) { // as fast as the socket takes it, one frame per write
             for (let k = 0; k < 4 && i < plan.frames.length; k++) res.write(plan.frames[i++]);
@@ -197,6 +211,6 @@ export function startMock(port, htmlPath) {
     res.end('{"error":"not found"}');
   });
   return new Promise(function (resolve) {
-    server.listen(port, '127.0.0.1', function () { resolve({ server: server, requests: requests }); });
+    server.listen(port, '127.0.0.1', function () { mock.server = server; resolve(mock); });
   });
 }
