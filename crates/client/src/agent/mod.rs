@@ -13,6 +13,7 @@ use crate::kit;
 use crate::state::{append_event, open_chat, show_toast, show_undo, with_events, with_session, AppCtx, LiveTurn, Phase};
 use crate::storage;
 use harness_core::agent_loop::{next_action, LoopConfig, NextAction};
+use harness_core::bundle;
 use harness_core::context::{assemble_with, plan_compaction, Options};
 use harness_core::events::{open_turn, regenerable_turn, retryable_turn, turn_live_edits, visible, DecisionBy, Event, EventKind, Outcome};
 use harness_core::permissions::{decide as policy, ApprovalMode, Permission};
@@ -588,7 +589,7 @@ async fn run_sandboxed(call: &ToolCall, ws: &Workspace) -> ToolOutcome {
     let page = call.name == "check_page";
     let r = if page {
         let path = harness_core::workspace::clean_path(arg("path")).unwrap_or_default();
-        kit::check_page(ws.get(&path).map(|b| &**b).unwrap_or(""), arg("script")).await
+        kit::check_page(&bundle::page(ws.get(&path).map(|b| &**b).unwrap_or(""), &path, ws), arg("script")).await
     } else {
         kit::run_js(arg("code"), &serde_json::to_string(&ws.files).unwrap_or_else(|_| "{}".into())).await
     };

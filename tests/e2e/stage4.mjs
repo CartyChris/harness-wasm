@@ -135,6 +135,24 @@ for (const scheme of ['light', 'dark']) {
   });
 }
 
+// ----------------------------------------- a page made of several files
+await step('many files', async () => {
+  const { ctx, page } = await open({ viewport: { width: 1440, height: 900 } });
+  const files = [
+    ['index.html', '<!doctype html><link rel="stylesheet" href="css/s.css"><h1>plain</h1><script defer src="js/app.js"></script><script type="module" src="js/mod.js"></script>'],
+    ['css/s.css', 'h1 { color: rgb(1, 2, 3) }'],
+    ['js/app.js', 'document.querySelector("h1").textContent = "classic";'],
+    ['js/word.js', 'export const word = " and module";'],
+    ['js/mod.js', 'import { word } from "./word.js";\nconst h = document.querySelector("h1"); h.textContent += word + " " + getComputedStyle(h).color;'],
+  ];
+  mock.script = (b) => { const n = results(b).length; return n < files.length ? call('write_file', { path: files[n][0], content: files[n][1] }) : n === files.length ? call('check_page', { path: 'index.html' }) : say('Built.'); };
+  await page.send('make a page of several files');
+  await page.idle();
+  const said = results(mock.requests.at(-1).body).at(-1);
+  check('many files: scripts, modules and styles all work in the sandbox', /classic and module rgb\(1, 2, 3\)/.test(said), said);
+  await ctx.close();
+});
+
 // -------------------------------------- the button row on narrow phones
 await step('narrow', async () => {
   const { ctx, page } = await open({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });

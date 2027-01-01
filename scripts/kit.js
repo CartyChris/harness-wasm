@@ -11,8 +11,8 @@
   // (sandbox="allow-scripts", no allow-same-origin) and a policy that blocks
   // every network request. It cannot reach this page, its storage or the
   // access token; results come back as one message of plain text.
-  var POLICY = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; worker-src blob:; " +
-    "style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:";
+  var POLICY = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data:; worker-src blob:; " +
+    "style-src 'unsafe-inline' data:; img-src data: blob:; font-src data:; media-src data: blob:";
   var META = '<meta http-equiv="Content-Security-Policy" content="' + POLICY + '">';
 
   // Runs inside the sandbox (and inside its worker): collects console output.
@@ -110,7 +110,10 @@
         var show = capture(window, out);
         function add(text) { out.ok = false; if (out.errors.length < 20) out.errors.push(String(text).slice(0, 500)); }
         window.addEventListener('error', function (e) {
-          if (e.message) add(e.message + (e.lineno ? ' (line ' + e.lineno + ')' : ''));
+          // Workspace scripts come in as data: addresses; name the file.
+          var from = [].filter.call(document.querySelectorAll('script[data-file]'), function (s) { return s.src === e.filename; })[0];
+          var file = from ? from.getAttribute('data-file') + ' ' : '';
+          if (e.message) add(e.message + (e.lineno ? ' (' + file + 'line ' + e.lineno + ')' : ''));
           else if (e.target && e.target !== window) add('could not load ' + (e.target.src || e.target.href || e.target.tagName) + ' (the check runs without network)');
         }, true);
         window.addEventListener('unhandledrejection', function (e) { add('unhandled rejection: ' + show(e.reason)); });

@@ -50,6 +50,7 @@ for (const file of files) {
   const starts = [];
   const heavyStarts = [];
   const streams = [];
+  const shown = []; // characters on screen at the end: proof that it waited for all of it
   const a = await fresh();
   for (let i = 0; i < ROUNDS; i++) starts.push(await a.load());
   for (let i = 0; i < 3; i++) {
@@ -59,6 +60,7 @@ for (const file of files) {
     await a.page.click('button[aria-label="Send"]');
     await a.page.waitForFunction(() => !document.querySelector('button[aria-label="Stop"]') && document.querySelector('.turn-foot'), null, { timeout: 60000 });
     streams.push((await a.busy()) - t0);
+    shown.push(await a.page.evaluate(() => document.querySelector('.msg-assistant').textContent.length));
   }
   await a.ctx.close();
   const b = await fresh(heavy);
@@ -67,7 +69,7 @@ for (const file of files) {
   for (let i = 0; i < ROUNDS; i++) heavyStarts.push(await b.load());
   await b.ctx.close();
   mock.server.close();
-  rows.push({ kb: Math.round(statSync(file).size / 1000), start_ms: Math.round(median(starts)), start_60_chats_ms: Math.round(median(heavyStarts)), stream_3000_tokens_work_ms: Math.round(median(streams)) });
+  rows.push({ kb: Math.round(statSync(file).size / 1000), start_ms: Math.round(median(starts)), start_60_chats_ms: Math.round(median(heavyStarts)), stream_3000_tokens_work_ms: Math.round(median(streams)), chars_shown: Math.min(...shown) });
 }
 await browser.close();
 files.forEach((f, i) => console.log('SPEED ' + f + ' ' + JSON.stringify(rows[i])));

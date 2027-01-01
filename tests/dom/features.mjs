@@ -274,6 +274,44 @@ add('web', async ({ open, mock }) => {
   check('web: cited pages are listed once, unsafe ones never', links.length === 1 && links[0].href === 'https://news.example/rain' && /noopener/.test(links[0].rel), links.map((l) => l.href).join());
   await a.close();
 });
+add('many files', async ({ open, mock }) => {
+  const a = await open();
+  const files = [['index.html', '<link rel="stylesheet" href="s.css"><h1>Hi</h1><script defer src="app.js"></script>'], ['s.css', 'h1{color:red}'], ['app.js', 'document.title = "one"']];
+  const write = (fs) => ({ delay: 1, frames: fs.flatMap(([path, content], i) => toolCallFrames('w' + Math.random(), 'write_file', { path, content }, i)) });
+  await a.click('.mode-chip');
+  await a.click(a.byText('.menu-item', /^Auto/));
+  mock.script = (b) => { const n = turnTools(b).length; return n < files.length ? write([files[n]]) : say('ok'); };
+  await a.send('make it');
+  await a.idle();
+  await a.click('.files-chip');
+  await a.click(a.$$('.files-sheet .file-row').find((r) => /index\.html/.test(r.textContent)).querySelector('.mini-btn'));
+  const doc = () => a.$('.artifact-frame').getAttribute('srcdoc');
+  check('many files: the preview brings its script and style along', /data:text\/css/.test(doc()) && /defer src="data:text\/javascript[^"]*one/.test(doc()), doc());
+  await a.click('.artifact-sheet button[aria-label="Close"]');
+  await a.close();
+  const wide = await open();
+  check('many files: still there after a reload', /index\.html/.test(JSON.stringify(await wide.events())));
+  await wide.close();
+});
+add('live preview', async ({ open, mock }) => {
+  const a = await open();
+  const plan = [['index.html', '<script src="app.js"></script>'], ['app.js', 'let v = 1']];
+  const write = (p) => ({ delay: 1, frames: toolCallFrames('w' + Math.random(), 'write_file', { path: p[0], content: p[1] }) });
+  mock.script = (b) => { const n = turnTools(b).length; return n < plan.length ? write(plan[n]) : say('ok'); };
+  await a.click('.mode-chip');
+  await a.click(a.byText('.menu-item', /^Auto/));
+  await a.send('make it');
+  await a.idle();
+  await a.click('.files-chip');
+  await a.click(a.$$('.files-sheet .file-row').find((r) => /index\.html/.test(r.textContent)).querySelector('.mini-btn'));
+  const doc = () => a.$('.artifact-frame').getAttribute('srcdoc');
+  const before = doc();
+  plan.splice(0, 2, ['app.js', 'let v = 2']);
+  await a.send('change it');
+  await a.until(() => /v%20=%202/.test(doc()), 'the preview to follow', 5000).catch(() => {});
+  check('live preview: it follows what the agent changes', /v%20=%201/.test(before) && /v%20=%202/.test(doc()), doc());
+  await a.close();
+}, { width: 1400, height: 900 });
 add('mention', async ({ open, mock }) => {
   const a = await open();
   mock.script = (b) => (b.messages.at(-1).role === 'tool' ? say('ok') : { delay: 1, frames: [...toolCallFrames('w1', 'write_file', { path: 'src/index.html', content: '<p>x</p>' })] });

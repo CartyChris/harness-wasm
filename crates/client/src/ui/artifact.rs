@@ -6,9 +6,11 @@
 use crate::agent;
 use crate::js;
 use crate::kit;
-use crate::state::{AppCtx, Artifact};
+use crate::state::{with_current, AppCtx, Artifact};
 use crate::ui::md::code_view;
 use crate::ui::parts::lang_of;
+use harness_core::bundle;
+use harness_core::workspace::Workspace;
 use leptos::prelude::*;
 
 /// The page check, in words.
@@ -38,7 +40,26 @@ pub fn ArtifactView(ctx: AppCtx, artifact: Artifact, docked: bool) -> impl IntoV
         format!("code.{}", if lang.is_empty() || lang.contains(' ') { "txt" } else { &lang })
     };
     let lang = if title.contains('.') { lang_of(&title) } else { lang };
-    let body = StoredValue::new(body);
+    // A workspace page comes with the scripts and styles it links to, and
+    // follows along when the agent changes any of them.
+    let path = StoredValue::new(title.clone());
+    let body = RwSignal::new(body);
+    let files = Memo::new(move |_| {
+        if !is_html {
+            return Workspace::default();
+        }
+        with_current(&ctx, |s| Workspace::derive(&s.events)).filter(|w| path.with_value(|p| w.files.contains_key(p))).unwrap_or_default()
+    });
+    Effect::new(move |before: Option<Option<std::sync::Arc<str>>>| {
+        let now = files.with(|w| path.with_value(|p| w.get(p).cloned()));
+        if let (Some(Some(old)), Some(new)) = (&before, &now) {
+            if old != new {
+                body.set(new.to_string());
+            }
+        }
+        now
+    });
+    let whole = Memo::new(move |_| files.with(|w| body.with(|b| path.with_value(|p| bundle::page(b, p, w)))));
     let lang = StoredValue::new(lang);
     let close = move |_| ctx.artifact.set(None);
 
@@ -46,17 +67,17 @@ pub fn ArtifactView(ctx: AppCtx, artifact: Artifact, docked: bool) -> impl IntoV
         if is_html && !show_source.get() {
             run.track();
             view! {
-                <iframe class="artifact-frame" class:is-phone=move || phone.get() sandbox="allow-scripts" title="HTML preview" srcdoc=body.get_value()></iframe>
+                <iframe class="artifact-frame" class:is-phone=move || phone.get() sandbox="allow-scripts" title="HTML preview" srcdoc=whole.get()></iframe>
             }
             .into_any()
         } else {
-            view! { <pre class="artifact-pre" tabindex="0">{body.with_value(|b| lang.with_value(|l| code_view(l, b)))}</pre> }.into_any()
+            view! { <pre class="artifact-pre" tabindex="0">{body.with(|b| lang.with_value(|l| code_view(l, b)))}</pre> }.into_any()
         }
     };
     let check = move |_| {
         checked.set(None);
         wasm_bindgen_futures::spawn_local(async move {
-            let r = kit::check_page(&body.get_value(), "").await;
+            let r = kit::check_page(&whole.get_untracked(), "").await;
             let ok = r.errors.is_empty();
             let lines = if ok { r.logs.into_iter().take(5).collect() } else { r.errors };
             checked.try_set(Some(Checked { ok, lines }));
@@ -104,8 +125,8 @@ pub fn ArtifactView(ctx: AppCtx, artifact: Artifact, docked: bool) -> impl IntoV
                 }
             })}
             <footer class="sheet-foot">
-                <button class="secondary-btn" on:click=move |_| js::copy_text(ctx, body.get_value())>"Copy"</button>
-                <button class="secondary-btn" on:click=move |_| kit::save_text(&file_name, &body.get_value(), "text/plain")>"Download"</button>
+                <button class="secondary-btn" on:click=move |_| js::copy_text(ctx, body.get_untracked())>"Copy"</button>
+                <button class="secondary-btn" on:click=move |_| kit::save_text(&file_name, &body.get_untracked(), "text/plain")>"Download"</button>
                 {is_html.then(|| view! {
                     <button class="secondary-btn" on:click=check>"Check"</button>
                     <button class="secondary-btn" on:click=move |_| run.update(|n| *n += 1)>"Reload"</button>

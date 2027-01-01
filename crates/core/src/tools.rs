@@ -101,7 +101,7 @@ pub static REGISTRY: [ToolSpec; 11] = [
         name: "check_page",
         kind: ToolKind::Run,
         title: "Check page",
-        description: "Load an HTML file from the workspace in an isolated sandbox for about a second and report script errors, console output, the title and the visible text. Use it after building or changing a page. Optional `script` runs in the page afterwards (for example to click something) and its returned value is reported.",
+        description: "Load an HTML file from the workspace in an isolated sandbox for about a second and report script errors, console output, the title and the visible text. Scripts, styles and SVGs it links to in the workspace are included. Use it after building or changing a page. Optional `script` runs in the page afterwards (for example to click something) and its returned value is reported.",
         params: r#"{"type":"object","properties":{"path":{"type":"string"},"script":{"type":"string"}},"required":["path"],"additionalProperties":false}"#,
     },
 ];
